@@ -1,6 +1,6 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import type { EventEnvelope } from './interfaces/event-envelope.js';
-import { healthSchema, ingressSchema } from './schemas/routes.js';
+import { ingressSchema, livenessSchema, readinessSchema } from './schemas/routes.js';
 import { checkLiveness, checkReadiness } from './services/health.service.js';
 
 /**
@@ -31,8 +31,8 @@ const acknowledge = (_req: FastifyRequest<{ Body: EventEnvelope }>, reply: Fasti
 };
 
 function Routes(fastify: FastifyInstance): void {
-  fastify.get('/health/live', { schema: healthSchema('Liveness probe') }, handleLiveness);
-  fastify.get('/health/ready', { schema: healthSchema('Readiness probe') }, handleReadiness);
+  fastify.get('/health/live', { schema: livenessSchema }, handleLiveness);
+  fastify.get('/health/ready', { schema: readinessSchema }, handleReadiness);
 
   fastify.post<{ Body: EventEnvelope }>('/QUOTES', { schema: ingressSchema('QUOTE') }, acknowledge);
   fastify.post<{ Body: EventEnvelope }>('/FXQUOTES', { schema: ingressSchema('FXQUOTE') }, acknowledge);

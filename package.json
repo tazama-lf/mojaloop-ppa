@@ -15,8 +15,8 @@
     "lint:eslint": "eslint \"**/*.ts\"",
     "lint:prettier": "prettier --check \"**/*.ts\"",
     "prepare": "husky",
-    "test": "jest --config=jest.config.ts --passWithNoTests --forceExit",
-    "test:watch": "jest --config=jest.config.ts --watch"
+    "test": "node --experimental-vm-modules node_modules/jest/bin/jest.js --config=jest.config.ts --passWithNoTests",
+    "test:watch": "node --experimental-vm-modules node_modules/jest/bin/jest.js --config=jest.config.ts --watch"
   },
   "lint-staged": {
     "*.{js,ts}": [

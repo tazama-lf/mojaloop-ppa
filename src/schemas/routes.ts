@@ -14,14 +14,22 @@ const readinessResponseSchema = {
   },
 };
 
-export const healthSchema = (summary: string): Record<string, unknown> => ({
+export const livenessSchema: Record<string, unknown> = {
   tags: ['health'],
-  summary,
+  summary: 'Liveness probe',
   response: {
-    [HTTP_OK]: { description: 'Healthy', type: 'null' },
-    [HTTP_SERVICE_UNAVAILABLE]: { description: 'Unhealthy', ...readinessResponseSchema },
+    [HTTP_OK]: { description: 'Process is responsive', type: 'null' },
   },
-});
+};
+
+export const readinessSchema: Record<string, unknown> = {
+  tags: ['health'],
+  summary: 'Readiness probe',
+  response: {
+    [HTTP_OK]: { description: 'Instance-local dependencies are reachable', ...readinessResponseSchema },
+    [HTTP_SERVICE_UNAVAILABLE]: { description: 'An instance-local dependency is unreachable', ...readinessResponseSchema },
+  },
+};
 
 export const ingressSchema = (eventType: string): Record<string, unknown> => ({
   tags: ['ingress'],

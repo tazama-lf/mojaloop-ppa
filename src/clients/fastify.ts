@@ -39,23 +39,18 @@ ajv.addSchema(eventEnvelopeSchema);
 
 let fastify: FastifyInstance;
 
-export default async function initializeFastifyClient(): Promise<FastifyInstance> {
-  fastify = Fastify({
-    logger: false,
-    https: {
-      cert: readFileSync(configuration.mtls.certPath),
-      key: readFileSync(configuration.mtls.keyPath),
-      ca: readFileSync(configuration.mtls.caPath),
-      requestCert: true,
-      rejectUnauthorized: true,
-      minVersion: 'TLSv1.2',
-    },
-  });
+/**
+ * Builds and readies a Fastify instance with schemas, swagger and routes
+ * registered - everything except the transport (`https` options), so tests
+ * can `inject()` against a plain HTTP instance without real certs.
+ */
+export async function buildApp(options: Record<string, unknown> = {}): Promise<FastifyInstance> {
+  const app = Fastify({ logger: false, ...options }) as FastifyInstance;
 
-  fastify.addSchema(eventEnvelopeSchema);
-  fastify.setValidatorCompiler(({ schema }) => ajv.compile(schema));
+  app.addSchema(eventEnvelopeSchema);
+  app.setValidatorCompiler(({ schema }) => ajv.compile(schema));
 
-  await fastify.register(fastifySwagger, {
+  await app.register(fastifySwagger, {
     openapi: {
       info: {
         title: 'PPA Ingress API',
@@ -68,13 +63,32 @@ export default async function initializeFastifyClient(): Promise<FastifyInstance
       ],
     },
   });
-  await fastify.register(fastifySwaggerUi, { routePrefix: '/documentation' });
+  await app.register(fastifySwaggerUi, { routePrefix: '/documentation' });
 
-  fastify.register(Routes);
-  await fastify.ready();
+  app.register(Routes);
+  await app.ready();
+  return app;
+}
+
+// TODO(US-PPA-01 follow-up): cover with a real mTLS integration test (self-signed
+// certs, live HTTPS handshake) - `inject()` in router.test.ts can't exercise the
+// TLS layer these two functions set up. Excluded from coverage until then.
+/* istanbul ignore next */
+export default async function initializeFastifyClient(): Promise<FastifyInstance> {
+  fastify = await buildApp({
+    https: {
+      cert: readFileSync(configuration.mtls.certPath),
+      key: readFileSync(configuration.mtls.keyPath),
+      ca: readFileSync(configuration.mtls.caPath),
+      requestCert: true,
+      rejectUnauthorized: true,
+      minVersion: 'TLSv1.2',
+    },
+  });
   return fastify;
 }
 
+/* istanbul ignore next */
 export async function destroyFastifyClient(): Promise<void> {
   await fastify.close();
 }
