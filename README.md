@@ -16,12 +16,6 @@ dispatches it to TMS with retry and circuit-breaking.
 In short: **Mojaloop event → validate → dedupe/classify → correlate →
 translate to ISO 20022 → validate → send to TMS.**
 
-## Stack
-
-Node.js (TypeScript) on Fastify, configured to mirror
-[`tms-service`](https://github.com/tazama-lf/tms-service)'s tooling
-(ESLint via `eslint-config-love`, Prettier, Jest, Husky + lint-staged).
-
 ## Status
 
 Early scaffold — project structure, linting, testing, and pre-commit hooks
@@ -29,8 +23,8 @@ are set up; core PPA logic is in progress.
 
 ## Scripts
 
-| Command | Purpose |
-|---|---|
+| Command                                       | Purpose                                 |
+| --------------------------------------------- | --------------------------------------- |
 | `npm run dev` / `npm run build` / `npm start` | Run in dev, compile, run compiled build |
-| `npm test` | Run Jest test suite |
-| `npm run lint` / `npm run fix` | Check / auto-fix lint & format issues |
+| `npm test`                                    | Run Jest test suite                     |
+| `npm run lint` / `npm run fix`                | Check / auto-fix lint & format issues   |
