@@ -21,6 +21,15 @@ translate to ISO 20022 → validate → send to TMS.**
 Early scaffold — project structure, linting, testing, and pre-commit hooks
 are set up; core PPA logic is in progress.
 
+## Todos
+
+### US-PPA-01 — Expose Per-Action Inbound Endpoints Over Mutual TLS
+
+- [x] Implement the four POST endpoints (`/QUOTES`, `/FXQUOTES`, `/TRANSFERS`, `/FXTRANSFERS`) and both health endpoints (`/health/live`, `/health/ready`)
+- [x] Configure the mTLS allow-list to contain exactly MLA's certificate (or its CA)
+- [x] Wire `/health/live` and `/health/ready` to their respective, instance-local-only scopes
+- [ ] Write tests (Jest, 95% coverage target) covering: valid certificate accepted, missing/unrecognised certificate rejected at the TLS layer, and each health endpoint's behaviour under every dependency state
+
 ## Scripts
 
 | Command                                       | Purpose                                 |

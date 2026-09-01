@@ -1,0 +1,58 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "Event Envelope",
+  "description": "The wrapper the MLA uses for every event it sends to the PPA.",
+  "type": "object",
+  "required": ["msgType", "eventType", "id", "correlationId", "fspiop-source", "body", "timestamp"],
+  "additionalProperties": false,
+  "properties": {
+    "msgType": {
+      "type": "string",
+      "enum": ["request", "callback"],
+      "description": "Type of the original event."
+    },
+    "eventType": {
+      "type": "string",
+      "enum": ["QUOTE", "FXQUOTE", "TRANSFER", "FXTRANSFER"],
+      "description": "Resource type."
+    },
+    "id": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Business identifier for this transaction leg."
+    },
+    "correlationId": {
+      "type": "string",
+      "minLength": 1,
+      "description": "MLA-generated technical trace id. Distinct from id."
+    },
+    "fspiop-source": {
+      "type": "string",
+      "minLength": 1,
+      "description": "DFSP that originated the request. Mandatory."
+    },
+    "fspiop-destination": {
+      "type": "string",
+      "description": "DFSP the callback is intended for."
+    },
+    "body": {
+      "type": "object",
+      "description": "Full original message body."
+    },
+    "timestamp": {
+      "type": "string",
+      "format": "date-time",
+      "description": "ISO 8601 - when the MLA consumed the event from Kafka."
+    },
+    "error": {
+      "type": "object",
+      "description": "Set only when the MLA has detected a rejection shape on the underlying record.",
+      "required": ["code", "description"],
+      "additionalProperties": false,
+      "properties": {
+        "code": { "type": "string", "minLength": 1 },
+        "description": { "type": "string", "minLength": 1 }
+      }
+    }
+  }
+}
