@@ -30,7 +30,11 @@ const config: Config.InitialOptions = {
   preset: 'ts-jest/presets/default-esm',
   resetMocks: true,
   roots: ['<rootDir>/__tests__/'],
-  setupFiles: ['dotenv/config'],
+  // Deliberately NOT loading the developer's .env here - every config field
+  // has a safe fallback (src/config.ts), so tests must be hermetic against
+  // whatever happens to be in a local dev .env (e.g. DOCS_INSECURE_HTTP=true
+  // would otherwise crash every test that imports config.ts, since Jest's
+  // NODE_ENV is 'test', not 'dev').
   testEnvironment: 'node',
   testMatch: ['**/*.test.ts'],
   testPathIgnorePatterns: ['/node_modules/'],
