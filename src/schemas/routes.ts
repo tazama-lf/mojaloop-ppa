@@ -34,7 +34,7 @@ export const readinessSchema: Record<string, unknown> = {
 export const ingressSchema = (eventType: string): Record<string, unknown> => ({
   tags: ['ingress'],
   summary: `Ingest a ${eventType} request or callback event`,
-  description: "Both legs of the event type (request and callback) are accepted here, distinguished by the envelope's `msgType`.",
+  description: 'Both legs of the event type (request and callback) are accepted here, distinguished by the envelope `msgType`.',
   body: { $ref: 'eventEnvelopeSchema#' },
   response: {
     [HTTP_OK]: { description: 'Envelope accepted and durably persisted', type: 'null' },

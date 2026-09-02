@@ -49,4 +49,9 @@ export const configuration: Configuration = {
     keyPath: readString('MTLS_KEY_PATH', 'certs/ppa-server.key'),
     caPath: readString('MTLS_CA_PATH', 'certs/mla-client-ca.crt'),
   },
+  docsInsecureHttp: readBoolean('DOCS_INSECURE_HTTP', false),
 };
+
+if (configuration.docsInsecureHttp && configuration.nodeEnv !== 'dev') {
+  throw new Error('DOCS_INSECURE_HTTP is only permitted when NODE_ENV=dev - it serves plain HTTP with no mTLS on every route');
+}

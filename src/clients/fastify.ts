@@ -7,6 +7,7 @@ import addFormatsPlugin from 'ajv-formats';
 const addFormats = addFormatsPlugin as unknown as (ajv: Ajv) => Ajv;
 import Fastify, { type FastifyInstance } from 'fastify';
 import { configuration } from '../config.js';
+import { loggerService } from '../logger.js';
 import Routes from '../router.js';
 import envelopeSchema from '../schemas/event-envelope.json' with { type: 'json' };
 
@@ -75,6 +76,12 @@ export async function buildApp(options: Record<string, unknown> = {}): Promise<F
 // TLS layer these two functions set up. Excluded from coverage until then.
 /* istanbul ignore next */
 export default async function initializeFastifyClient(): Promise<FastifyInstance> {
+  if (configuration.docsInsecureHttp) {
+    loggerService.warn('DOCS_INSECURE_HTTP is set - serving plain HTTP with NO mTLS on any route. Dev only.', 'initializeFastifyClient');
+    fastify = await buildApp();
+    return fastify;
+  }
+
   fastify = await buildApp({
     https: {
       cert: readFileSync(configuration.mtls.certPath),

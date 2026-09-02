@@ -15,4 +15,11 @@ export interface Configuration {
   logLevel: string;
   logPretty: boolean;
   mtls: MtlsConfig;
+  /**
+   * Dev-only escape hatch: serves plain HTTP instead of mTLS, so tools like a
+   * browser (Swagger UI) that can't easily present a client cert can reach
+   * the server. This drops mTLS for every route, not just /documentation -
+   * there is no per-route TLS. Refused at boot outside `nodeEnv !== 'dev'`.
+   */
+  docsInsecureHttp: boolean;
 }
