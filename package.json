@@ -16,7 +16,9 @@
     "lint:prettier": "prettier --check \"**/*.ts\"",
     "prepare": "husky",
     "test": "node --experimental-vm-modules node_modules/jest/bin/jest.js --config=jest.config.ts --passWithNoTests",
-    "test:watch": "node --experimental-vm-modules node_modules/jest/bin/jest.js --config=jest.config.ts --watch"
+    "test:watch": "node --experimental-vm-modules node_modules/jest/bin/jest.js --config=jest.config.ts --watch",
+    "curl:mtls": "curl --cert certs/client.crt --key certs/client.key --cacert certs/ca.crt https://localhost:3000/health/live -v",
+    "curl:mtls:reject": "curl --cacert certs/ca.crt https://localhost:3000/health/live -v"
   },
   "lint-staged": {
     "*.{js,ts}": [

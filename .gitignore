@@ -2,4 +2,5 @@ build
 CLAUDE.md
 coverage
 certs
+.env
 node_modules
