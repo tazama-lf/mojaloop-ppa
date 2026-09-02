@@ -1,3 +1,5 @@
+build
 CLAUDE.md
-node_modules
 coverage
+certs
+node_modules
