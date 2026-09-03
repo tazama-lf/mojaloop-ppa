@@ -31,6 +31,14 @@ are set up; core PPA logic is in progress.
 - [x] Write tests (Jest) covering the four POST endpoints (valid/invalid envelope) and each health endpoint's behaviour
 - [ ] 🚩 DEFERRED: mTLS handshake test — valid certificate accepted, missing/unrecognised certificate rejected at the TLS layer. Needs real self-signed certs (CA, valid client leaf, untrusted leaf) and a live HTTPS handshake; not coverable via Fastify's `inject()`. See `TODO(US-PPA-01 follow-up)` in `src/clients/fastify.ts`.
 
+### US-PPA-02 — Write-Ahead Persist Before Acknowledging MLA
+
+- [ ] Implement the step-1 reachability check ahead of any other processing
+- [ ] Implement the atomic write-ahead persist and the durable-ack gate before returning 200
+- [ ] Implement the write-ahead entry's lifecycle (clear on success, mark failed on dead-letter)
+- [ ] Write tests (Jest, 95% coverage target) covering: both dependencies up, either down, a write failure after a successful reachability check, and confirming MLA doesn't advance its offset on a 503
+- [ ] Confirm the write-ahead store technology once the hosting-location decision lands (FSD §4.7), sized for peak TPS (125), not just sustained
+
 ## Scripts
 
 | Command                                       | Purpose                                 |

@@ -1,0 +1,41 @@
+services:
+  ppa:
+    build: .
+    ports:
+      - '${PORT:-3000}:${PORT:-3000}'
+    env_file:
+      - .env
+    environment:
+      HOST: 0.0.0.0
+      MTLS_CERT_PATH: /home/app/certs/server.crt
+      MTLS_KEY_PATH: /home/app/certs/server.key
+      MTLS_CA_PATH: /home/app/certs/ca.crt
+      PG_HOST: postgres
+      PG_PORT: 5432
+      PG_USER: ppa
+      PG_PASSWORD: ppa
+      PG_DATABASE: ppa
+    volumes:
+      - ./certs:/home/app/certs:ro
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: ppa
+      POSTGRES_PASSWORD: ppa
+      POSTGRES_DB: ppa
+    ports:
+      - '5432:5432'
+    volumes:
+      - ppa-postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ['CMD-SHELL', 'pg_isready -U ppa -d ppa']
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+volumes:
+  ppa-postgres-data:
