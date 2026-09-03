@@ -8,6 +8,11 @@
 import type { Configuration } from './interfaces/config.js';
 
 const DEFAULT_PORT = 3002;
+const DEFAULT_PG_PORT = 5432;
+const DEFAULT_PG_POOL_MAX = 10;
+const DEFAULT_SWEEP_MAX_ATTEMPTS = 3;
+const DEFAULT_CACHE_PORT = 6379;
+const DEFAULT_CACHE_DB = 0;
 
 const readString = (name: string, fallback?: string): string => {
   const value = process.env[name];
@@ -37,6 +42,14 @@ const readBoolean = (name: string, fallback: boolean): boolean => {
   return raw.toLowerCase() === 'true';
 };
 
+/** An unset variable and an explicitly empty one both mean "not configured" here. */
+const readOptional = (name: string): string | undefined => {
+  const value = process.env[name];
+  return value === undefined || value === '' ? undefined : value;
+};
+
+const cachePassword = readOptional('CACHE_PASSWORD');
+
 export const configuration: Configuration = {
   functionName: readString('FUNCTION_NAME', 'payment-platform-adaptor'),
   nodeEnv: readString('NODE_ENV', 'dev'),
@@ -48,6 +61,22 @@ export const configuration: Configuration = {
     certPath: readString('MTLS_CERT_PATH', 'certs/ppa-server.crt'),
     keyPath: readString('MTLS_KEY_PATH', 'certs/ppa-server.key'),
     caPath: readString('MTLS_CA_PATH', 'certs/mla-client-ca.crt'),
+  },
+  postgres: {
+    host: readString('PG_HOST', 'localhost'),
+    port: readNumber('PG_PORT', DEFAULT_PG_PORT),
+    user: readString('PG_USER', 'ppa'),
+    password: readString('PG_PASSWORD', 'ppa'),
+    database: readString('PG_DATABASE', 'ppa'),
+    ssl: readBoolean('PG_SSL', false),
+    poolMax: readNumber('PG_POOL_MAX', DEFAULT_PG_POOL_MAX),
+    sweepMaxAttempts: readNumber('WRITE_AHEAD_MAX_ATTEMPTS', DEFAULT_SWEEP_MAX_ATTEMPTS),
+  },
+  cache: {
+    host: readString('CACHE_HOST', 'localhost'),
+    port: readNumber('CACHE_PORT', DEFAULT_CACHE_PORT),
+    ...(cachePassword === undefined ? {} : { password: cachePassword }),
+    db: readNumber('CACHE_DB', DEFAULT_CACHE_DB),
   },
   docsInsecureHttp: readBoolean('DOCS_INSECURE_HTTP', false),
 };

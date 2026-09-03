@@ -7,17 +7,13 @@
  * criteria, not an oversight.
  */
 
+import { isWriteAheadStoreReachable } from './write-ahead.service.js';
 import type { ReadinessResult } from '../interfaces/health.js';
-
-// TODO(US-PPA-02): replace with a real check against the write-ahead store
-// once it exists. Stubbed true for now so /health/ready is meaningful before
-// that store lands.
-const isWriteAheadStoreReachable = (): boolean => true;
 
 export const checkLiveness = (): boolean => true;
 
-export const checkReadiness = (): ReadinessResult => {
-  const writeAheadStore = isWriteAheadStoreReachable();
+export const checkReadiness = async (): Promise<ReadinessResult> => {
+  const writeAheadStore = await isWriteAheadStoreReachable();
   return {
     ready: writeAheadStore,
     checks: { writeAheadStore },

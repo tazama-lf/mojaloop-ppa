@@ -1,11 +1,19 @@
+import { afterAll, beforeAll, beforeEach, describe, expect, it, jest } from '@jest/globals';
 import type { FastifyInstance } from 'fastify';
-import { buildApp } from '../src/clients/fastify.js';
+import { mockRedis } from './helpers/cache-mock.js';
+import { mockPool } from './helpers/postgres-mock.js';
+
+const { buildApp } = await import('../src/clients/fastify.js');
 
 describe('router', () => {
   let app: FastifyInstance;
 
   beforeAll(async () => {
     app = await buildApp();
+  });
+
+  beforeEach(async () => {
+    await mockPool.query('DELETE FROM write_ahead');
   });
 
   afterAll(async () => {
@@ -36,9 +44,12 @@ describe('router', () => {
       timestamp: new Date().toISOString(),
     };
 
-    it('acknowledges a valid envelope with 200', async () => {
+    it('acknowledges a valid envelope with 200 and durably persists it', async () => {
       const res = await app.inject({ method: 'POST', url, payload: validEnvelope });
       expect(res.statusCode).toBe(200);
+      const { rows } = await mockPool.query('SELECT * FROM write_ahead WHERE id = $1', ['txn-1']);
+      expect(rows).toHaveLength(1);
+      expect(rows[0].status).toBe('pending');
     });
 
     it('rejects a missing required field with 400', async () => {
@@ -50,6 +61,39 @@ describe('router', () => {
     it('rejects an unrecognised field with 400', async () => {
       const res = await app.inject({ method: 'POST', url, payload: { ...validEnvelope, extra: 'nope' } });
       expect(res.statusCode).toBe(400);
+    });
+
+    it('returns 503 and does not ack when the write-ahead store is unreachable', async () => {
+      const spy = jest.spyOn(mockPool, 'query').mockRejectedValueOnce(new Error('connection refused'));
+      const res = await app.inject({ method: 'POST', url, payload: validEnvelope });
+      expect(res.statusCode).toBe(503);
+      spy.mockRestore();
+      const { rows } = await mockPool.query('SELECT * FROM write_ahead WHERE id = $1', ['txn-1']);
+      expect(rows).toHaveLength(0);
+    });
+
+    it('returns 503 and does not ack when ValKey is unreachable', async () => {
+      const spy = jest.spyOn(mockRedis, 'ping').mockRejectedValueOnce(new Error('connection refused'));
+      const res = await app.inject({ method: 'POST', url, payload: validEnvelope });
+      expect(res.statusCode).toBe(503);
+      spy.mockRestore();
+      const { rows } = await mockPool.query('SELECT * FROM write_ahead WHERE id = $1', ['txn-1']);
+      expect(rows).toHaveLength(0);
+    });
+
+    it('returns 503 when the write-ahead store is reachable but the write fails', async () => {
+      const realQuery = mockPool.query.bind(mockPool);
+      const spy = jest
+        .spyOn(mockPool, 'query')
+        // 1st call: isWriteAheadStoreReachable's SELECT 1 - let it succeed for real.
+        .mockImplementationOnce((...args: Parameters<typeof realQuery>) => realQuery(...args))
+        // 2nd call: writeAhead's INSERT - simulate a write failure.
+        .mockImplementationOnce(() => {
+          throw new Error('write failed');
+        });
+      const res = await app.inject({ method: 'POST', url, payload: validEnvelope });
+      expect(res.statusCode).toBe(503);
+      spy.mockRestore();
     });
   });
 });

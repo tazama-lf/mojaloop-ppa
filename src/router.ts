@@ -1,10 +1,12 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
+import { isCacheReachable } from './clients/cache.js';
 import type { EventEnvelope } from './interfaces/event-envelope.js';
 import { ingressSchema, livenessSchema, readinessSchema } from './schemas/routes.js';
 import { checkLiveness, checkReadiness } from './services/health.service.js';
+import { isWriteAheadStoreReachable, writeAhead } from './services/write-ahead.service.js';
 
 /**
- * Ingress routes (US-PPA-01).
+ * Ingress routes (US-PPA-01, US-PPA-02).
  *
  * Per-action rather than one generic endpoint, mirroring the per-action Kafka
  * topic model upstream. Each endpoint receives both legs of its event type
@@ -18,16 +20,28 @@ const handleLiveness = (_req: FastifyRequest, reply: FastifyReply): void => {
   reply.code(checkLiveness() ? HTTP_OK : HTTP_SERVICE_UNAVAILABLE).send();
 };
 
-const handleReadiness = (_req: FastifyRequest, reply: FastifyReply): void => {
-  const result = checkReadiness();
+const handleReadiness = async (_req: FastifyRequest, reply: FastifyReply): Promise<void> => {
+  const result = await checkReadiness();
   reply.code(result.ready ? HTTP_OK : HTTP_SERVICE_UNAVAILABLE).send(result);
 };
 
-// TODO(US-PPA-02): write-ahead persist before acknowledging. Stubbed as an
-// immediate 200 for now so the endpoint contract (routes, mTLS, schema) can
-// land ahead of that story.
-const acknowledge = (_req: FastifyRequest<{ Body: EventEnvelope }>, reply: FastifyReply): void => {
-  reply.code(HTTP_OK).send();
+// TODO(US-PPA-02 follow-up): step 1 must also gate on the PPA→TMS circuit
+// breaker (US-PPA-13) - that client doesn't exist in this repo yet.
+const acknowledge = async (req: FastifyRequest<{ Body: EventEnvelope }>, reply: FastifyReply): Promise<void> => {
+  const [writeAheadReachable, cacheReachable] = await Promise.all([isWriteAheadStoreReachable(), isCacheReachable()]);
+  if (!writeAheadReachable || !cacheReachable) {
+    reply.code(HTTP_SERVICE_UNAVAILABLE).send();
+    return;
+  }
+
+  try {
+    await writeAhead(req.body);
+    reply.code(HTTP_OK).send();
+  } catch {
+    // Reachable at the check but the write itself failed - do not ack an
+    // event that is not durably recorded (US-PPA-02 AC).
+    reply.code(HTTP_SERVICE_UNAVAILABLE).send();
+  }
 };
 
 function Routes(fastify: FastifyInstance): void {

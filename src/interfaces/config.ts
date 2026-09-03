@@ -7,6 +7,35 @@ export interface MtlsConfig {
   caPath: string;
 }
 
+/**
+ * PPA's own write-ahead/DLQ store (FSD §4.7) - one Postgres instance, two
+ * write paths (write-ahead on receipt, DLQ on failure), kept entirely
+ * separate from Tazama's own Postgres/Redis/NATS.
+ */
+export interface PostgresConfig {
+  host: string;
+  port: number;
+  user: string;
+  password: string;
+  database: string;
+  ssl: boolean;
+  poolMax: number;
+  /** Bounded retry budget for the startup sweep's auto-resume of crash-orphaned `pending` entries (US-PPA-02 addendum) before they fall to the DLQ. */
+  sweepMaxAttempts: number;
+}
+
+/**
+ * ValKey (Redis-compatible) cache (FSD §4.5). Only the step-1 reachability
+ * probe is in scope here (US-PPA-02) - correlation-state merging is a later
+ * epic, not this story.
+ */
+export interface CacheConfig {
+  host: string;
+  port: number;
+  password?: string;
+  db: number;
+}
+
 export interface Configuration {
   functionName: string;
   nodeEnv: string;
@@ -15,6 +44,8 @@ export interface Configuration {
   logLevel: string;
   logPretty: boolean;
   mtls: MtlsConfig;
+  postgres: PostgresConfig;
+  cache: CacheConfig;
   /**
    * Dev-only escape hatch: serves plain HTTP instead of mTLS, so tools like a
    * browser (Swagger UI) that can't easily present a client cert can reach

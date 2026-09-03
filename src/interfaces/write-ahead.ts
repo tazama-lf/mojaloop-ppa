@@ -1,0 +1,56 @@
+import type { EventEnvelope } from './event-envelope.js';
+
+/**
+ * PPA's write-ahead/DLQ store (FSD §4.7) - one store, two write paths:
+ * written here on receipt before the MLA ack, resolved on pipeline success,
+ * or left as a DLQ entry on failure.
+ */
+export enum WriteAheadStatus {
+  Pending = 'pending',
+  Completed = 'completed',
+  Failed = 'failed',
+}
+
+export interface WriteAheadEntry {
+  id: string;
+  correlationId: string;
+  eventType: string;
+  msgType: string;
+  envelope: EventEnvelope;
+  status: WriteAheadStatus;
+  error?: { code: string; description: string };
+  /** Auto-resume attempts by the startup sweep (US-PPA-02 addendum) - distinct from TMS delivery retries (US-PPA-13), which are a later epic's concern. */
+  attempts: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface WriteAheadStore {
+  /** Step-1 gate (US-PPA-02 AC #1): reachability check before any other processing. */
+  isReachable: () => Promise<boolean>;
+  /** Atomic insert on receipt, before the MLA ack (US-PPA-02 AC #2/#3). */
+  write: (envelope: EventEnvelope) => Promise<void>;
+  /** Clears/marks-complete on reaching pipeline step 9 successfully. */
+  resolve: (id: string) => Promise<void>;
+  /** Marks failed and leaves the entry as a DLQ entry on dead-letter. */
+  markFailed: (id: string, error: { code: string; description: string }) => Promise<void>;
+}
+
+/**
+ * Startup sweep result (US-PPA-02 addendum): a crash-orphaned `pending`
+ * entry means "the message was fine, PPA just died mid-flight" - not "this
+ * message is broken." Auto-resume it, bounded by a retry budget so a
+ * genuinely poisonous entry still converges to the DLQ (US-PPA-15) instead
+ * of retrying forever - mirroring the retry-then-dead-letter pattern
+ * US-PPA-13 already applies to TMS delivery.
+ */
+export interface WriteAheadSweepResult {
+  /** Entries the sweep found in `pending` status. */
+  found: number;
+  /** Reprocessed successfully and resolved. */
+  resumed: number;
+  /** Retry budget exhausted this sweep - moved to `failed` (DLQ, alerted). */
+  deadLettered: number;
+  /** Still under budget, still pending - eligible for the next sweep. */
+  stillPending: number;
+}
