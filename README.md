@@ -63,6 +63,11 @@ envelope is written atomically before returning 200; a write failure after a
 successful reachability check also returns 503. See `src/schemas/write-ahead.ts`
 for the table DDL.
 
+**Envelope validation (US-PPA-03):** the ingress ajv schema already enforces
+the story's structural checks; on rejection, the envelope is written to the
+DLQ as `failed` (with a synthetic id if `id` itself is missing) alongside
+the specific failed check, then a 400 is returned as before.
+
 **Startup sweep (addendum to US-PPA-02):** on boot, PPA finds any `pending`
 write-ahead entries left over from a crash (PPA died after acking MLA but
 before finishing processing) and auto-resumes them, bounded by a retry
@@ -204,6 +209,39 @@ operator-gated).
 - [x] Write tests (Jest) covering: nothing pending, resume-and-resolve on success, increment-and-stay-pending under budget, dead-letter-with-`SWEEP_EXHAUSTED` on exhaustion
 - [x] Real-Postgres smoke test: seeded real leftover `pending` rows from an earlier session, restarted the `ppa` container three times, watched `attempts` climb 1→2→3 and the entries land in `failed` with a clear error, confirmed a 4th restart touches nothing further
 - [ ] 🚩 DEFERRED: `reprocess` is currently a stub that always fails (`"Epic 7 processing pipeline is not implemented yet"`) — Epic 7's actual validate/dedupe/correlate/translate/send-to-TMS pipeline doesn't exist in this repo yet, so every entry currently converges to the DLQ after 3 restarts rather than actually resuming. The mechanism is correct and tested; the real hook-up happens when Epic 7 lands.
+
+### US-PPA-03 — Validate the Incoming Envelope
+
+The story's five structural checks (`msgType`/`eventType` are valid enums,
+`id`/`fspiop-source` non-empty, `body` non-null) turned out to already be
+fully covered by US-PPA-01's ingress ajv schema (`src/schemas/event-envelope.json`)
+— that schema was added as an implementation default during US-PPA-01, ahead
+of this story, and happens to enforce the same checks almost 1:1. Re-implementing
+that check logic here would be pure duplication.
+
+What ajv's rejection *didn't* do, though, and what this story actually
+requires: a rejected envelope has to land in the DLQ with the specific
+failed check logged — not just vanish with a bare 400. That gap is real and
+is what got implemented.
+
+No PII masking step was needed on PPA's side: party-identity fields are
+already tokenized upstream, before MLA ever consumes the event (FSD
+§4.6/§4.7/§10.3's PII-protection component) — by the time PPA sees an
+envelope, there's nothing left to mask.
+
+- [x] Structural validation checks — already satisfied by US-PPA-01's ajv ingress schema (see above); no new check logic needed
+- [x] Wire the dead-letter path: `Fastify.setErrorHandler` now writes a `failed` write-ahead/DLQ entry (`writeAheadValidationFailure`) with the specific failed check whenever ajv rejects an envelope, before the existing 400 response — the 400 itself is otherwise unchanged
+- [x] A missing `id` (or any field an INSERT would otherwise require) gets a synthetic `invalid:<uuid>` id so the rejected payload is never silently discarded for lack of a key
+- [x] Write tests (Jest) covering: missing required field → 400 + DLQ entry with synthetic id, unrecognised field → 400 + DLQ entry under its own id, both asserting the actual DB row, not just the response code
+- [x] Confirmed a 400 is a safe, designed response, not an unspecified one: MLA's own error-handling table (message-ingestion FSD §5.6) explicitly covers "PPA returns a 4xx" — **no retry** ("retrying will not help"), **no stall**, MLA logs the envelope as an error, raises an ops alert, and advances its offset immediately so one bad envelope never blocks the partition behind it. Retry-with-backoff is reserved for 5xx/timeout only.
+- [ ] 🚩 NOTED: the FSD is internally inconsistent on this exact point — §5.6 states the 4xx→advance-offset behaviour plainly, but §12 Open Item #8 simultaneously lists the same question as unconfirmed between CCH and Paysys. The *design* is clear and safe; it just lacks final stakeholder sign-off in the source document. Nothing to build differently here — flagging for whoever tracks FSD sign-off.
+
+### US-PPA-04 — Enforce Idempotency Before Translation
+
+- [ ] Implement the atomic check-and-set against the write-ahead store, keyed on `{id}:{isoMessageType}`
+- [ ] Confirm the TTL is long enough to cover the widest plausible re-delivery window across all event types, not just the transfer leg
+- [ ] Write tests (Jest, 95% coverage target) covering: first event of a given pair processed, a repeat dropped for every event type (including a transfer terminal-state repeat with a different `TxSts` value), and a concurrent-replica race on the same pair
+- [ ] 🚩 DEFERRED: confirming with the Mojaloop Partner whether conflicting terminal states can actually occur on COMESA's DRPP — external/upstream confirmation, not resolvable from this repo
 
 ## Scripts
 

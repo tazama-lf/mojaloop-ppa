@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { getPool, isPostgresReachable } from '../clients/postgres.js';
 import { configuration } from '../config.js';
 import type { EventEnvelope } from '../interfaces/event-envelope.js';
@@ -43,6 +44,46 @@ export async function markWriteAheadFailed(id: string, error: { code: string; de
     JSON.stringify(error),
     id,
   ]);
+}
+
+/**
+ * Persists the outcome of an ajv rejection - this function does no
+ * validation itself. ajv (`clients/fastify.ts`'s `setErrorHandler`) is the
+ * sole validator, reused as-is, both for US-PPA-03's structural checks and
+ * for anything additionalProperties/format-related; `failedCheck` is
+ * ajv's own message, just formatted.
+ *
+ * A separate insert (not `write` + `markFailed`) because the envelope never
+ * reached `writeAhead` - it failed before any row existed for this id, so
+ * there is nothing to transition. It may also be missing the very fields
+ * (`id`, `correlationId`, ...) that a normal INSERT would key or require -
+ * a synthetic id keeps the row insertable without silently discarding the
+ * rejected payload. The envelope is persisted verbatim: PII fields are
+ * already tokenized upstream by MLA's PII-protection component (FSD
+ * §4.6/§4.7/§10.3), so there is nothing left for PPA to mask.
+ */
+export async function writeAheadValidationFailure(rawEnvelope: unknown, failedCheck: string): Promise<void> {
+  const body = rawEnvelope !== null && typeof rawEnvelope === 'object' ? (rawEnvelope as Record<string, unknown>) : {};
+  const id = typeof body.id === 'string' && body.id !== '' ? body.id : `invalid:${randomUUID()}`;
+  const correlationId = typeof body.correlationId === 'string' ? body.correlationId : '';
+  const eventType = typeof body.eventType === 'string' ? body.eventType : '';
+  const msgType = typeof body.msgType === 'string' ? body.msgType : '';
+
+  await getPool().query(
+    `INSERT INTO write_ahead (id, correlation_id, event_type, msg_type, envelope, status, error)
+     VALUES ($1, $2, $3, $4, $5, $6, $7)
+     ON CONFLICT (id) DO NOTHING`,
+    [
+      id,
+      correlationId,
+      eventType,
+      msgType,
+      JSON.stringify(rawEnvelope),
+      WriteAheadStatus.Failed,
+      JSON.stringify({ code: 'VALIDATION_FAILED', description: failedCheck }),
+    ],
+  );
+  loggerService.warn(`Envelope failed ingress validation and was dead-lettered as ${id}: ${failedCheck}`, 'writeAheadValidationFailure');
 }
 
 async function getPendingEntries(): Promise<WriteAheadEntry[]> {

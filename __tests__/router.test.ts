@@ -52,15 +52,25 @@ describe('router', () => {
       expect(rows[0].status).toBe('pending');
     });
 
-    it('rejects a missing required field with 400', async () => {
+    it('rejects a missing required field with 400 and dead-letters it with a synthetic id (US-PPA-03)', async () => {
       const { id: _id, ...withoutId } = validEnvelope;
       const res = await app.inject({ method: 'POST', url, payload: withoutId });
       expect(res.statusCode).toBe(400);
+      const { rows } = await mockPool.query("SELECT * FROM write_ahead WHERE id LIKE 'invalid:%'");
+      expect(rows).toHaveLength(1);
+      expect(rows[0].status).toBe('failed');
+      expect(rows[0].error.code).toBe('VALIDATION_FAILED');
+      expect(rows[0].error.description).toContain('id');
+      expect(rows[0].envelope).toMatchObject(withoutId);
     });
 
-    it('rejects an unrecognised field with 400', async () => {
+    it('rejects an unrecognised field with 400 and dead-letters it under its own id (US-PPA-03)', async () => {
       const res = await app.inject({ method: 'POST', url, payload: { ...validEnvelope, extra: 'nope' } });
       expect(res.statusCode).toBe(400);
+      const { rows } = await mockPool.query('SELECT * FROM write_ahead WHERE id = $1', ['txn-1']);
+      expect(rows).toHaveLength(1);
+      expect(rows[0].status).toBe('failed');
+      expect(rows[0].error.code).toBe('VALIDATION_FAILED');
     });
 
     it('returns 503 and does not ack when the write-ahead store is unreachable', async () => {

@@ -5,11 +5,12 @@ import { Ajv } from 'ajv';
 // ajv-formats' CJS default export isn't picked up cleanly under NodeNext ESM resolution - cast, not a behavior change.
 import addFormatsPlugin from 'ajv-formats';
 const addFormats = addFormatsPlugin as unknown as (ajv: Ajv) => Ajv;
-import Fastify, { type FastifyInstance } from 'fastify';
+import Fastify, { type FastifyError, type FastifyInstance } from 'fastify';
 import { configuration } from '../config.js';
 import { loggerService } from '../logger.js';
 import Routes from '../router.js';
 import envelopeSchema from '../schemas/event-envelope.json' with { type: 'json' };
+import { writeAheadValidationFailure } from '../services/write-ahead.service.js';
 
 /**
  * Fastify instance for the PPA's ingress, served over mutual TLS.
@@ -50,6 +51,20 @@ export async function buildApp(options: Record<string, unknown> = {}): Promise<F
 
   app.addSchema(eventEnvelopeSchema);
   app.setValidatorCompiler(({ schema }) => ajv.compile(schema));
+
+  // US-PPA-03: validation is ajv alone (setValidatorCompiler above) - this
+  // handler does no checking of its own, it only persists ajv's verdict. A
+  // rejected envelope lands in the DLQ (same write_ahead table, status
+  // 'failed', per FSD §4.7) with the specific failed check, instead of just
+  // vanishing with a 400 - the 400 itself is otherwise unchanged
+  // (reply.send(error) preserves Fastify's default status/shape).
+  app.setErrorHandler(async (error: FastifyError, request, reply) => {
+    if (error.validation && error.validationContext === 'body') {
+      const failedCheck = error.validation.map((issue) => `${issue.instancePath || '/'} ${issue.message ?? ''}`.trim()).join('; ');
+      await writeAheadValidationFailure(request.body, failedCheck);
+    }
+    await reply.send(error);
+  });
 
   await app.register(fastifySwagger, {
     openapi: {
