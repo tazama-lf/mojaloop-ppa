@@ -12,35 +12,15 @@ import { loggerService } from '../logger.js';
  * pipeline stages (US-PPA-02 Method step 5) - not called from this story.
  */
 
-interface WriteAheadRow {
-  id: string;
-  correlation_id: string;
-  event_type: string;
-  msg_type: string;
-  envelope: EventEnvelope;
-  status: WriteAheadStatus;
-  error: { code: string; description: string } | null;
-  attempts: number;
-  created_at: string;
-  updated_at: string;
-}
-
 const NO_ATTEMPTS = 0;
 const ATTEMPT_INCREMENT = 1;
 const FIRST_ROW = 0;
 
-const rowToEntry = (row: WriteAheadRow): WriteAheadEntry => ({
-  id: row.id,
-  correlationId: row.correlation_id,
-  eventType: row.event_type,
-  msgType: row.msg_type,
-  envelope: row.envelope,
-  status: row.status,
-  ...(row.error === null ? {} : { error: row.error }),
-  attempts: row.attempts,
-  createdAt: row.created_at,
-  updatedAt: row.updated_at,
-});
+/** Column aliases so a row query result is already `WriteAheadEntry`-shaped - no separate row type or mapping function needed for a casing difference. */
+const SELECT_ENTRY_COLUMNS = `
+  id, correlation_id AS "correlationId", event_type AS "eventType", msg_type AS "msgType",
+  envelope, status, error, attempts, created_at AS "createdAt", updated_at AS "updatedAt"
+`;
 
 export const isWriteAheadStoreReachable = isPostgresReachable;
 
@@ -66,10 +46,12 @@ export async function markWriteAheadFailed(id: string, error: { code: string; de
 }
 
 async function getPendingEntries(): Promise<WriteAheadEntry[]> {
-  const { rows } = await getPool().query<WriteAheadRow>('SELECT * FROM write_ahead WHERE status = $1 ORDER BY created_at ASC', [
-    WriteAheadStatus.Pending,
-  ]);
-  return rows.map(rowToEntry);
+  const { rows } = await getPool().query<Omit<WriteAheadEntry, 'error'> & { error: { code: string; description: string } | null }>(
+    `SELECT ${SELECT_ENTRY_COLUMNS} FROM write_ahead WHERE status = $1 ORDER BY created_at ASC`,
+    [WriteAheadStatus.Pending],
+  );
+  // Postgres returns an absent `error` as null; the domain type wants it omitted, not null (exactOptionalPropertyTypes).
+  return rows.map(({ error, ...entry }): WriteAheadEntry => (error === null ? entry : { ...entry, error }));
 }
 
 async function incrementAttempts(id: string): Promise<number> {
