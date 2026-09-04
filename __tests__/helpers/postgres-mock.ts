@@ -1,5 +1,6 @@
 import { jest } from '@jest/globals';
 import { newDb } from 'pg-mem';
+import { idempotencySchemaSql } from '../../src/schemas/idempotency.js';
 import { writeAheadSchemaSql } from '../../src/schemas/write-ahead.js';
 
 /**
@@ -12,6 +13,7 @@ const db = newDb();
 const { Pool } = db.adapters.createPg();
 export const mockPool = new Pool();
 await mockPool.query(writeAheadSchemaSql);
+await mockPool.query(idempotencySchemaSql);
 
 jest.unstable_mockModule('../../src/clients/postgres.js', () => ({
   getPool: () => mockPool,

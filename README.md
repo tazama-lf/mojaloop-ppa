@@ -42,8 +42,10 @@ src/
 │   ├── postgres.ts          # Write-ahead/DLQ store connection (pg.Pool)
 │   └── cache.ts             # ValKey reachability probe (ioredis)
 ├── services/
-│   ├── health.service.ts    # Liveness/readiness logic
-│   └── write-ahead.service.ts  # Persist, resolve, dead-letter, startup sweep
+│   ├── health.service.ts          # Liveness/readiness logic
+│   ├── write-ahead.service.ts     # Persist, resolve, dead-letter, startup sweep
+│   ├── classification.service.ts  # Trigger -> isoMessageType (US-PPA-05 slice, see below)
+│   └── idempotency.service.ts     # US-PPA-04's atomic check-and-set
 ├── interfaces/               # Shared TypeScript types, one file per domain
 └── schemas/                  # JSON Schema (envelope) + OpenAPI route schemas + DDL
 ```
@@ -67,6 +69,14 @@ for the table DDL.
 the story's structural checks; on rejection, the envelope is written to the
 DLQ as `failed` (with a synthetic id if `id` itself is missing) alongside
 the specific failed check, then a 400 is returned as before.
+
+**Idempotency before translation (US-PPA-04):** `claimTriggerOnce(id, isoMessageType)`
+does an atomic check-and-set against a dedicated `processed_pairs` table before any
+trigger event (Quote/Transfer request or callback) would be translated — a repeat is
+silently dropped. FXQUOTE/FXTRANSFER are never triggers, so idempotency doesn't apply
+to them at all. Built and fully tested, but not yet wired into a live request path —
+there's no pipeline stage between "persisted" and "translate" to call it from until
+Epic 7 lands.
 
 **Startup sweep (addendum to US-PPA-02):** on boot, PPA finds any `pending`
 write-ahead entries left over from a crash (PPA died after acking MLA but
@@ -238,10 +248,33 @@ envelope, there's nothing left to mask.
 
 ### US-PPA-04 — Enforce Idempotency Before Translation
 
-- [ ] Implement the atomic check-and-set against the write-ahead store, keyed on `{id}:{isoMessageType}`
-- [ ] Confirm the TTL is long enough to cover the widest plausible re-delivery window across all event types, not just the transfer leg
-- [ ] Write tests (Jest, 95% coverage target) covering: first event of a given pair processed, a repeat dropped for every event type (including a transfer terminal-state repeat with a different `TxSts` value), and a concurrent-replica race on the same pair
+This story's own key (`{id}:{isoMessageType}`) is the *output* of classification (US-PPA-05) — its Method even says "proceed to translation **and classification** (US-PPA-05 onward)," which only makes sense if classification has already run. The story numbering doesn't reflect this dependency. Rather than build a disposable PPA-04-only helper, the trigger→`isoMessageType` slice was pulled forward as the first real piece of US-PPA-05's own classification logic (`src/services/classification.service.ts`), sourced from FSD §6.4.1's table — to be *extended*, not duplicated, when US-PPA-05's full scope (caching/enrichment) is built.
+
+Scope correction along the way: this check applies only to **trigger** events (Quote request/callback, Transfer prepare/fulfil) — FXQUOTE/FXTRANSFER are enrichment/correlation-only and never reach translation, so they're correctly excluded, not an oversight.
+
+- [x] Implement the atomic check-and-set, keyed on `{id}:{isoMessageType}` — `src/services/idempotency.service.ts`'s `claimTriggerOnce`, backed by a dedicated `processed_pairs` table (`src/schemas/idempotency.ts`) — separate from `write_ahead` deliberately: this tracks a dedup *fact*, not an envelope record, so it isn't a second write-path on the same store (that would contradict FSD §4.7's "one store, two write paths, not a third mechanism" for write-ahead/DLQ specifically — a different concern from this one)
+- [x] TTL: rows are never purged — Postgres, not ValKey, so there's no eviction-driven risk to guard against, and "never expires" trivially satisfies "must exceed the widest re-delivery window". Revisit only if table growth becomes an operational concern.
+- [x] Write tests (Jest) covering: first event of a pair claimed, a repeat dropped, a transfer terminal-state repeat with a different `TxSts` still dropped (the key is blind to `TxSts` by design — it lives in the envelope body, not the key), different `isoMessageType`s for the same `id` are distinct pairs, and a concurrent-replica race resolving to exactly one winner
+- [x] Real-Postgres smoke test: confirmed `processed_pairs` (composite PK `(id, iso_message_type)`) is created at boot against `docker-compose.yml`
+- [ ] 🚩 NOT WIRED: `claimTriggerOnce`/`classifyTrigger` are built and fully tested but not yet called from any live request path — there is no pipeline stage between "envelope persisted" and "translate" to invoke them from yet (Epic 7). Deliberately left as a clean, isolated unit rather than bolted onto the startup sweep's still-stubbed `reprocess` hook.
 - [ ] 🚩 DEFERRED: confirming with the Mojaloop Partner whether conflicting terminal states can actually occur on COMESA's DRPP — external/upstream confirmation, not resolvable from this repo
+
+### US-PPA-05 — Classify Each Event's Trigger and Caching Behaviour
+
+`classification.service.ts` already delivers the trigger/`isoMessageType` half (pulled forward for US-PPA-04). This story's own remaining scope: the second, independent classification axis (what data each event *caches*, regardless of whether it also triggers), the unconditional-cache-write step, and dead-lettering unclassifiable `eventType`+`msgType` combinations. Its own Method step 3 ("Cache — write... (US-PPA-06)") and step 4 ("route to the matching translation story (US-PPA-08/09/10/11)") both depend on stories that don't exist yet — same forward-dependency shape as US-PPA-04, so expect the same "isolated, tested, not fully wired" outcome here too.
+
+- [ ] Implement the classification-table lookup's second axis: what data is cacheable per event (independent of trigger status)
+- [ ] Wire the unconditional cache write ahead of any trigger routing (depends on US-PPA-06 existing — see below)
+- [ ] Wire routing to the correct downstream translation story for trigger events (depends on Epic 7's translation stories, none of which exist yet)
+- [ ] Write tests (Jest, 95% coverage target) covering every row of the classification table, confirming trigger events are also cached, plus the unclassifiable-combination dead-letter path
+- [ ] 🚩 LIKELY UNREACHABLE IN PRACTICE: "unclassifiable combination" dead-lettering — ajv's ingress schema already constrains `eventType`/`msgType` to their enum values, so every combination reaching this step is already one of the 8 known pairs. Worth building defensively regardless, but flagging honestly rather than pretending it's a live code path today.
+
+### US-PPA-06 — Accumulate Cacheable Data into the Correlation Cache
+
+- [ ] Implement the atomic read-modify-write against ValKey (Lua-scripted compare-and-merge — a plain read-then-write loses concurrent-replica updates), applied uniformly regardless of whether the event also triggers
+- [ ] Implement TTL calculation per FSD §9.3 (must account for MLA ingestion delay under Kafka lag, not just the Mojaloop expiration field)
+- [ ] Wire the hard-stop 503 path for a ValKey-unreachable condition at cache-write time (should not occur, since step 1 already gated on reachability — treat it as a hard-stop if it does anyway, not a silent skip)
+- [ ] Write tests (Jest, 95% coverage target) covering: concurrent-replica merge correctness for both trigger and non-trigger events, TTL expiry, and the ValKey-unreachable hard-stop
 
 ## Scripts
 

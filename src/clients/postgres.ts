@@ -1,5 +1,6 @@
 import { Pool } from 'pg';
 import { configuration } from '../config.js';
+import { idempotencySchemaSql } from '../schemas/idempotency.js';
 import { writeAheadSchemaSql } from '../schemas/write-ahead.js';
 
 /**
@@ -26,6 +27,7 @@ export function getPool(): Pool {
 export async function initializePostgresClient(): Promise<Pool> {
   const client = getPool();
   await client.query(writeAheadSchemaSql);
+  await client.query(idempotencySchemaSql);
   return client;
 }
 
