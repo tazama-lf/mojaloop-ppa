@@ -1,6 +1,7 @@
 import type { FastifyInstance } from 'fastify';
 import { destroyCacheClient, initializeCacheClient } from './clients/cache.js';
 import initializeFastifyClient, { destroyFastifyClient } from './clients/fastify.js';
+import { destroyMetricsServer, initializeMetricsServer } from './clients/metrics-server.js';
 import { destroyPostgresClient, initializePostgresClient } from './clients/postgres.js';
 import { configuration } from './config.js';
 import type { EventEnvelope } from './interfaces/event-envelope.js';
@@ -24,6 +25,7 @@ const reprocess = async (_envelope: EventEnvelope): Promise<void> => {
 export const runServer = async (): Promise<void> => {
   await Promise.all([initializePostgresClient(), initializeCacheClient()]);
   await sweepPendingEntries(reprocess);
+  await initializeMetricsServer();
   fastify = await initializeFastifyClient();
   await fastify.listen({ port: configuration.port, host: configuration.host });
   loggerService.log(`Fastify listening on ${configuration.host}:${configuration.port}`, 'runServer');
@@ -32,7 +34,7 @@ export const runServer = async (): Promise<void> => {
 const shutdown = async (signal: string): Promise<void> => {
   loggerService.log(`Received ${signal}, shutting down`, 'shutdown');
   try {
-    await destroyFastifyClient();
+    await Promise.all([destroyFastifyClient(), destroyMetricsServer()]);
     await Promise.all([destroyPostgresClient(), destroyCacheClient()]);
   } catch (err) {
     loggerService.error('Error during shutdown', err, 'shutdown');

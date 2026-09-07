@@ -1,0 +1,11 @@
+# Local-dev-only scrape config, for verifying PPA's /metrics endpoint is
+# actually scrapeable end-to-end - not CCH's real Prometheus deployment,
+# which is a shared, cluster-wide instance outside this repo's scope
+# (System Deployment IDD §10).
+global:
+  scrape_interval: 15s
+
+scrape_configs:
+  - job_name: 'ppa'
+    static_configs:
+      - targets: ['ppa:9464']

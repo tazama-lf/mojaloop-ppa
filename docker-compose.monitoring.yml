@@ -1,0 +1,19 @@
+# Optional overlay, not part of the base stack - Prometheus is a shared,
+# cluster-wide observability instance in real deployments (System
+# Deployment IDD §10), not a per-service dependency PPA's own compose file
+# should own. Use this only to verify PPA's /metrics endpoint is actually
+# scrapeable end-to-end during local development:
+#
+#   docker compose -f docker-compose.yml -f docker-compose.monitoring.yml up
+#
+# Prometheus UI: http://localhost:9090
+
+services:
+  prometheus:
+    image: prom/prometheus:latest
+    volumes:
+      - ./monitoring/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+    ports:
+      - '9090:9090'
+    depends_on:
+      - ppa

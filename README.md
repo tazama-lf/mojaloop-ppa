@@ -40,13 +40,15 @@ src/
 ├── clients/
 │   ├── fastify.ts           # HTTPS/mTLS server, ajv validation, swagger
 │   ├── postgres.ts          # Write-ahead/DLQ store connection (pg.Pool)
-│   └── cache.ts             # ValKey: reachability probe, correlation merge, quote-id-map
+│   ├── cache.ts             # ValKey: reachability probe, correlation merge, quote-id-map
+│   └── metrics-server.ts    # Prometheus scrape endpoint - separate listener, no mTLS
 ├── services/
 │   ├── health.service.ts          # Liveness/readiness logic
 │   ├── write-ahead.service.ts     # Persist, resolve, dead-letter, startup sweep
 │   ├── classification.service.ts  # Trigger + cacheable-content classification, anchor extraction (US-PPA-05)
 │   ├── correlation.service.ts     # Anchor resolution (incl. quote-id-map lookup) + cache-merge orchestration (US-PPA-05/06)
-│   └── idempotency.service.ts     # US-PPA-04's atomic check-and-set
+│   ├── idempotency.service.ts     # US-PPA-04's atomic check-and-set
+│   └── metrics.service.ts         # Prometheus counters (prom-client), starting with US-PPA-07's domestic-discard counter
 ├── interfaces/               # Shared TypeScript types, one file per domain
 └── schemas/                  # JSON Schema (envelope) + OpenAPI route schemas + DDL
 ```
@@ -91,6 +93,20 @@ corridor capture, not just the FSD's prose. Built and fully tested (including
 against real ValKey, not just `ioredis-mock`), but not yet wired into a live
 request path — see the Todos below.
 
+**Metrics (prep for US-PPA-07):** a separate Prometheus scrape endpoint
+(`GET /metrics` on its own listener, `METRICS_PORT`, default `9464`) —
+plain HTTP, no mTLS, deliberately not a route on the ingress Fastify
+instance. CCH's confirmed monitoring stack is Prometheus/Grafana/Loki/
+Tempo/Mimir (System Deployment IDD §10); Prometheus scrapes over the
+cluster-internal network, never through the public load balancer MLA's
+traffic uses, so this listener relies on network segmentation rather than
+TLS client certs — putting it behind the same mTLS as ingress would mean
+either breaking US-PPA-01's "exactly one allow-listed certificate" contract
+or mixing an external caller's trust domain with an internal scraper's.
+Verified against a real container: confirmed listening, confirmed serving
+real Prometheus exposition format, confirmed the main ingress port has no
+`/metrics` route (a genuinely separate instance, not just a separate path).
+
 **Startup sweep (addendum to US-PPA-02):** on boot, PPA finds any `pending`
 write-ahead entries left over from a crash (PPA died after acking MLA but
 before finishing processing) and auto-resumes them, bounded by a retry
@@ -118,6 +134,8 @@ first use. Copy `.env.template` to `.env` and adjust for local development.
 | `PG_POOL_MAX`                 | `10`                           | Connection pool size                                                   |
 | `WRITE_AHEAD_MAX_ATTEMPTS`    | `3`                            | Startup sweep's auto-resume budget before dead-lettering               |
 | `CACHE_HOST`/`PORT`/`PASSWORD`/`DB` | `localhost`/`6379`/-/`0` | ValKey (reachability probe only, so far)                               |
+| `CACHE_CORRELATION_TTL_SECONDS` | `300`                    | Correlation-state TTL (static default, not the FSD's real formula — see below) |
+| `METRICS_HOST`/`METRICS_PORT`  | `0.0.0.0`/`9464`               | Prometheus scrape endpoint — separate listener, no mTLS                |
 
 ## Local Development
 
@@ -162,6 +180,17 @@ The image is a three-stage build (`builder` compiles TS → JS,
 `dep-resolver` strips dev dependencies, `run-env` is
 `distroless/nodejs22-debian12:nonroot`) — no shell, no npm, no dev tooling in
 the final image.
+
+**Monitoring overlay (optional, local dev only):** `docker-compose.monitoring.yml`
+adds a Prometheus instance scraping PPA's `/metrics` — deliberately a separate
+compose file, not part of the base stack, since CCH's real Prometheus is a
+shared, cluster-wide instance outside this repo's scope (System Deployment
+IDD §10), not a per-service dependency `docker-compose.yml` should own.
+
+```bash
+docker compose -f docker-compose.yml -f docker-compose.monitoring.yml up --build -d
+# Prometheus UI: http://localhost:9090 - Status > Targets should show "ppa" as UP
+```
 
 ## Testing
 
@@ -296,6 +325,27 @@ Scope correction along the way: this check applies only to **trigger** events (Q
 - [ ] 🚩 NOT WIRED: see US-PPA-05 above — same gate.
 - [x] Write tests (Jest) covering: first merge creates the entry, a second merge to a different field accumulates without disturbing the first, `createdAt` is preserved across merges (concurrent-replica-safe by construction — see `mergeState`'s doc comment for why per-field merges never conflict), and the field-less "touch only" path (TRANSFER events)
 - [ ] 🚩 DEFERRED: the ValKey-unreachable hard-stop at cache-write time isn't separately tested — step 1's existing reachability gate (US-PPA-02) already covers this in practice, and `mergeState` throws if the client was never initialized, but no dedicated test exercises a mid-write ValKey outage specifically
+
+### US-PPA-07 — Discriminate Domestic vs. Cross-Border Transfers
+
+The story's own description brackets in FXTRANSFER (`"for TRANSFER [and FXTRANSFER] trigger events"`), but this is a known, already-flagged issue in the story doc itself (review finding R-21, Low, Open): FSD §6.4.1 classifies FXTRANSFER as correlation/audit-only, so it never reaches trigger classification at all. This already matches what's built — `classifyTrigger` always returns `null` for FXTRANSFER — so todo #4 below is effectively pre-resolved by the existing design, not left open.
+
+**Metrics infrastructure built ahead of the discriminator itself** — a real
+Prometheus counter (`ppa_domestic_transfer_discarded_total`), not the
+placeholder-JSON-snapshot approach an earlier reference project used. That
+reference's own code comment explicitly disclaimed itself as "not a
+substitute for a real metrics backend once there is more than one replica
+to aggregate across" — and PPA is explicitly horizontally scaled (HPA floor
+of 2+, System Deployment IDD §6.2), so a per-process counter would silently
+undercount in production. CCH's monitoring stack (Prometheus/Grafana/Loki/
+Tempo/Mimir) is confirmed, not proposed (IDD §10), so building the real
+thing was the correct call, not scope creep.
+
+- [x] Metrics infrastructure: `prom-client`-based `Registry` + `Counter` (`src/services/metrics.service.ts`), a dedicated `GET /metrics` Prometheus scrape endpoint on its own listener (`src/clients/metrics-server.ts`, `METRICS_PORT`, no mTLS — see the Architecture section above for why). Verified with a real Prometheus instance (`docker-compose.monitoring.yml`, kept separate from the base stack — see Docker/Deployment), not just a raw `curl` against the endpoint: confirmed the `ppa` scrape target reports `health: up`, and confirmed `ppa_domestic_transfer_discarded_total` is actually queryable through Prometheus's own PromQL API — real end-to-end scrape-and-aggregate, not just "the endpoint responds."
+- [ ] Implement the FX-state-and-linkage-field check (look up correlation cache for FX-quote state; inspect the TRANSFER prepare body for `determiningTransferId`)
+- [ ] Implement the silent-discard path for domestic transfers (no TMS message, no DLQ entry, no alert — increment `domesticTransferDiscardedCounter`, already built)
+- [ ] Write tests (Jest, 95% coverage target) covering: clear cross-border (FX state present), clear domestic (no FX state, no linkage field), and the race case (FX state absent at trigger time but `determiningTransferId` present — still cross-border, proceeds degraded)
+- [x] Resolve whether FXTRANSFER should reach this discriminator at all (R-21) — no: FXTRANSFER never trigger-classifies in this codebase, so it never reaches this step; scoped to TRANSFER only
 
 ## Scripts
 

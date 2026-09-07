@@ -3,10 +3,12 @@ services:
     build: .
     ports:
       - '${PORT:-3000}:${PORT:-3000}'
+      - '${METRICS_PORT:-9464}:${METRICS_PORT:-9464}'
     env_file:
       - .env
     environment:
       HOST: 0.0.0.0
+      METRICS_HOST: 0.0.0.0
       MTLS_CERT_PATH: /home/app/certs/server.crt
       MTLS_KEY_PATH: /home/app/certs/server.key
       MTLS_CA_PATH: /home/app/certs/ca.crt

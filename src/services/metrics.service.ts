@@ -1,0 +1,32 @@
+import { Counter, Registry } from 'prom-client';
+
+/**
+ * Prometheus metrics (CCH's confirmed monitoring stack - System Deployment
+ * IDD §10). A dedicated `Registry`, not `prom-client`'s global default -
+ * keeps this module's metrics self-contained and trivially resettable in
+ * tests without reaching into global state.
+ *
+ * Scoped to what US-PPA-07 actually needs right now (one counter), not a
+ * speculative full metrics catalogue - add more `Counter`/`Gauge`
+ * definitions here as later stories need them, registered against the same
+ * `registry`.
+ */
+export const registry = new Registry();
+
+/**
+ * US-PPA-07 AC: "A counter metric is incremented" when a TRANSFER trigger is
+ * discarded as domestic (Phase 1 out of scope) - not an error, not a DLQ
+ * entry, just operational visibility that it happened. Each PPA replica
+ * tracks its own count; Prometheus sums across replicas at scrape time, so
+ * this is meaningful even though the value here is only ever one process's
+ * local total.
+ */
+export const domesticTransferDiscardedCounter = new Counter({
+  name: 'ppa_domestic_transfer_discarded_total',
+  help: 'Count of TRANSFER trigger events discarded as domestic (Phase 1 out of scope, FSD §11)',
+  registers: [registry],
+});
+
+export const recordDomesticTransferDiscarded = (): void => {
+  domesticTransferDiscardedCounter.inc();
+};

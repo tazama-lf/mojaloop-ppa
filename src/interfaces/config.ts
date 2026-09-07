@@ -44,6 +44,22 @@ export interface CacheConfig {
   correlationTtlSeconds: number;
 }
 
+/**
+ * Prometheus scrape endpoint (CCH's confirmed monitoring stack - System
+ * Deployment IDD §10: Prometheus/Grafana/Loki/Tempo/Mimir). Deliberately a
+ * separate listener from the mTLS ingress Fastify instance, not a route on
+ * it: Prometheus scrapes over the cluster-internal network, never through
+ * the public load balancer MLA's traffic uses (IDD §11.1's subnet model),
+ * and requiring a client cert here would mean either breaking US-PPA-01's
+ * "exactly one allow-listed certificate" contract or mixing an external
+ * caller's trust domain with an internal scraper's - so this listener is
+ * plain HTTP, secured by network segmentation, not mTLS.
+ */
+export interface MetricsConfig {
+  host: string;
+  port: number;
+}
+
 export interface Configuration {
   functionName: string;
   nodeEnv: string;
@@ -54,6 +70,7 @@ export interface Configuration {
   mtls: MtlsConfig;
   postgres: PostgresConfig;
   cache: CacheConfig;
+  metrics: MetricsConfig;
   /**
    * Dev-only escape hatch: serves plain HTTP instead of mTLS, so tools like a
    * browser (Swagger UI) that can't easily present a client cert can reach
