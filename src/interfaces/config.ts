@@ -34,6 +34,14 @@ export interface CacheConfig {
   port: number;
   password?: string;
   db: number;
+  /**
+   * Correlation-state TTL (US-PPA-06, FSD §9.3). Static default for now, not
+   * the FSD's real formula - `max(expected transaction timeout, worst-case
+   * MLA->PPA transit + Kafka lag) + buffer`. 300s covers any realistic
+   * COMESA cross-border transaction window plus Kafka lag with headroom;
+   * retune once real DRPP transit/lag numbers exist.
+   */
+  correlationTtlSeconds: number;
 }
 
 export interface Configuration {

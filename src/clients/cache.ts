@@ -1,12 +1,21 @@
 import { Redis } from 'ioredis';
 import { configuration } from '../config.js';
+import type { MergeableField, TransactionState } from '../interfaces/correlation.js';
 import { loggerService } from '../logger.js';
+import { mergeStateScript } from '../schemas/correlation.js';
 
 /**
- * ValKey (Redis-compatible) client - step-1 reachability probe only
- * (US-PPA-02). Correlation-state merging (FSD §4.5, §6.4) is a later epic,
- * not this story.
+ * ValKey (Redis-compatible) client. Step-1 reachability probe (US-PPA-02)
+ * plus correlation-state merging (US-PPA-05/06, FSD §4.5, §6.4).
  */
+
+const CORRELATION_KEY_PREFIX = 'correlation:';
+const MERGE_SCRIPT_NUM_KEYS = 1;
+
+/** One string->string mapping per namespace, TTL-bound. See `correlation.service.ts`'s `resolveAnchor` for why this exists and how it's used. */
+export type IdMapNamespace = 'quote' | 'fxtransfer';
+
+const idMapKey = (namespace: IdMapNamespace, id: string): string => `${namespace}-id-map:${id}`;
 
 let client: Redis | undefined;
 
@@ -37,6 +46,82 @@ export async function isCacheReachable(): Promise<boolean> {
   } catch {
     return false;
   }
+}
+
+/** Parse one hash field back into the sub-object it was JSON-encoded from, or undefined if the field was never merged. */
+const parseField = (raw: string | undefined): Record<string, unknown> | undefined =>
+  raw === undefined ? undefined : (JSON.parse(raw) as Record<string, unknown>);
+
+const FIELD_VALUE_STRIDE = 2;
+const VALUE_OFFSET = 1;
+
+/** Redis's Lua HGETALL reply arrives as a flat `[field, value, field, value, ...]` array - fold it into a hash first. */
+const flatToHash = (flat: string[]): Record<string, string> => {
+  const hash: Record<string, string> = {};
+  for (let i = 0; i < flat.length; i += FIELD_VALUE_STRIDE) {
+    const field = flat[i];
+    const value = flat[i + VALUE_OFFSET];
+    if (field !== undefined && value !== undefined) hash[field] = value;
+  }
+  return hash;
+};
+
+const hashToState = (key: string, hash: Record<string, string | undefined>): TransactionState => {
+  const quote = parseField(hash.quote);
+  const quoteCallback = parseField(hash.quoteCallback);
+  const fxQuote = parseField(hash.fxQuote);
+  const fxQuoteCallback = parseField(hash.fxQuoteCallback);
+  const fxTransfer = parseField(hash.fxTransfer);
+  return {
+    key,
+    correlationId: hash.correlationId ?? '',
+    createdAt: hash.createdAt ?? '',
+    updatedAt: hash.updatedAt ?? '',
+    ...(quote === undefined ? {} : { quote }),
+    ...(quoteCallback === undefined ? {} : { quoteCallback }),
+    ...(fxQuote === undefined ? {} : { fxQuote }),
+    ...(fxQuoteCallback === undefined ? {} : { fxQuoteCallback }),
+    ...(fxTransfer === undefined ? {} : { fxTransfer }),
+  };
+};
+
+/**
+ * Merges one event's cacheable data into its transaction leg's accumulated
+ * state (US-PPA-06). `field` is undefined for events that only touch/refresh
+ * the entry without contributing a named field (TRANSFER - see
+ * `classification.service.ts`'s `classifyCacheable`).
+ */
+export async function mergeState(
+  anchor: string,
+  correlationId: string,
+  field: MergeableField | undefined,
+  data: Record<string, unknown> | undefined,
+): Promise<TransactionState> {
+  if (!client) throw new Error('Cache client is not initialized');
+  const now = new Date().toISOString();
+  const flat = (await client.eval(
+    mergeStateScript,
+    MERGE_SCRIPT_NUM_KEYS,
+    `${CORRELATION_KEY_PREFIX}${anchor}`,
+    correlationId,
+    now,
+    now,
+    field ?? '',
+    field === undefined ? '' : JSON.stringify(data),
+    configuration.cache.correlationTtlSeconds,
+  )) as string[];
+  return hashToState(anchor, flatToHash(flat));
+}
+
+export async function setIdMap(namespace: IdMapNamespace, id: string, anchor: string): Promise<void> {
+  if (!client) throw new Error('Cache client is not initialized');
+  await client.set(idMapKey(namespace, id), anchor, 'EX', configuration.cache.correlationTtlSeconds);
+}
+
+export async function getIdMap(namespace: IdMapNamespace, id: string): Promise<string | undefined> {
+  if (!client) throw new Error('Cache client is not initialized');
+  const anchor = await client.get(idMapKey(namespace, id));
+  return anchor ?? undefined;
 }
 
 export async function destroyCacheClient(): Promise<void> {

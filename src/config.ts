@@ -13,6 +13,7 @@ const DEFAULT_PG_POOL_MAX = 10;
 const DEFAULT_SWEEP_MAX_ATTEMPTS = 3;
 const DEFAULT_CACHE_PORT = 6379;
 const DEFAULT_CACHE_DB = 0;
+const DEFAULT_CORRELATION_TTL_SECONDS = 300;
 
 const readString = (name: string, fallback?: string): string => {
   const value = process.env[name];
@@ -77,6 +78,7 @@ export const configuration: Configuration = {
     port: readNumber('CACHE_PORT', DEFAULT_CACHE_PORT),
     ...(cachePassword === undefined ? {} : { password: cachePassword }),
     db: readNumber('CACHE_DB', DEFAULT_CACHE_DB),
+    correlationTtlSeconds: readNumber('CACHE_CORRELATION_TTL_SECONDS', DEFAULT_CORRELATION_TTL_SECONDS),
   },
   docsInsecureHttp: readBoolean('DOCS_INSECURE_HTTP', false),
 };

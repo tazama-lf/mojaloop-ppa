@@ -40,11 +40,12 @@ src/
 ├── clients/
 │   ├── fastify.ts           # HTTPS/mTLS server, ajv validation, swagger
 │   ├── postgres.ts          # Write-ahead/DLQ store connection (pg.Pool)
-│   └── cache.ts             # ValKey reachability probe (ioredis)
+│   └── cache.ts             # ValKey: reachability probe, correlation merge, quote-id-map
 ├── services/
 │   ├── health.service.ts          # Liveness/readiness logic
 │   ├── write-ahead.service.ts     # Persist, resolve, dead-letter, startup sweep
-│   ├── classification.service.ts  # Trigger -> isoMessageType (US-PPA-05 slice, see below)
+│   ├── classification.service.ts  # Trigger + cacheable-content classification, anchor extraction (US-PPA-05)
+│   ├── correlation.service.ts     # Anchor resolution (incl. quote-id-map lookup) + cache-merge orchestration (US-PPA-05/06)
 │   └── idempotency.service.ts     # US-PPA-04's atomic check-and-set
 ├── interfaces/               # Shared TypeScript types, one file per domain
 └── schemas/                  # JSON Schema (envelope) + OpenAPI route schemas + DDL
@@ -77,6 +78,18 @@ silently dropped. FXQUOTE/FXTRANSFER are never triggers, so idempotency doesn't 
 to them at all. Built and fully tested, but not yet wired into a live request path —
 there's no pipeline stage between "persisted" and "translate" to call it from until
 Epic 7 lands.
+
+**Classification and correlation (US-PPA-05/06):** every event resolves to a shared
+transaction anchor (`correlation.service.ts`'s `resolveAnchor`) and merges its
+cacheable data into one accumulated ValKey hash per leg (`cache.ts`'s `mergeState`,
+an atomic Lua script), regardless of whether the event also triggers a message.
+QUOTE callback and FXTRANSFER callback can't resolve their own anchor from their
+body — each looks up an id-map entry its own request/prepare leg wrote, with a
+bounded retry (one generalized mechanism, `IdMapNamespace`, not duplicated per
+event type). Anchor field paths and this whole failure mode were confirmed against a real DRPP
+corridor capture, not just the FSD's prose. Built and fully tested (including
+against real ValKey, not just `ioredis-mock`), but not yet wired into a live
+request path — see the Todos below.
 
 **Startup sweep (addendum to US-PPA-02):** on boot, PPA finds any `pending`
 write-ahead entries left over from a crash (PPA died after acking MLA but
@@ -261,20 +274,28 @@ Scope correction along the way: this check applies only to **trigger** events (Q
 
 ### US-PPA-05 — Classify Each Event's Trigger and Caching Behaviour
 
-`classification.service.ts` already delivers the trigger/`isoMessageType` half (pulled forward for US-PPA-04). This story's own remaining scope: the second, independent classification axis (what data each event *caches*, regardless of whether it also triggers), the unconditional-cache-write step, and dead-lettering unclassifiable `eventType`+`msgType` combinations. Its own Method step 3 ("Cache — write... (US-PPA-06)") and step 4 ("route to the matching translation story (US-PPA-08/09/10/11)") both depend on stories that don't exist yet — same forward-dependency shape as US-PPA-04, so expect the same "isolated, tested, not fully wired" outcome here too.
+`classification.service.ts` already delivered the trigger/`isoMessageType` half (pulled forward for US-PPA-04). This pass added the second, independent axis (`classifyCacheable`) and, underneath both, the hardest actual problem: **correlating every event in a payment leg to one shared anchor**, verified against a real corridor capture (`DRPP_Kafka_E2E_Pack`, cited by the FSD itself in US-MLA-05), not just the FSD's prose tables.
 
-- [ ] Implement the classification-table lookup's second axis: what data is cacheable per event (independent of trigger status)
-- [ ] Wire the unconditional cache write ahead of any trigger routing (depends on US-PPA-06 existing — see below)
-- [ ] Wire routing to the correct downstream translation story for trigger events (depends on Epic 7's translation stories, none of which exist yet)
-- [ ] Write tests (Jest, 95% coverage target) covering every row of the classification table, confirming trigger events are also cached, plus the unclassifiable-combination dead-letter path
-- [ ] 🚩 LIKELY UNREACHABLE IN PRACTICE: "unclassifiable combination" dead-lettering — ajv's ingress schema already constrains `eventType`/`msgType` to their enum values, so every combination reaching this step is already one of the 8 known pairs. Worth building defensively regardless, but flagging honestly rather than pretending it's a live code path today.
+**What the real data confirmed:**
+- The anchor (transactionId/transferId) is present directly in the body for QUOTE request, FXQUOTE (both legs), and FXTRANSFER prepare — but at a *different* JSON path per event type (`CdtTrfTxInf.PmtId.EndToEndId` for those; `CdtTrfTxInf.PmtId.TxId`, i.e. `envelope.id` itself, for TRANSFER). No single flat field read covers every case.
+- **QUOTE callback carries no anchor at all** — confirmed empirically by decoding a real `putQuotesByID` record: its only identifier is its own `quoteId`, not the transaction anchor. This is a trigger event (`pain.013`), so it's on the critical path, not an edge case.
+- Fixed with a small side-mapping (`<namespace>-id-map:<id> → anchor`), written by the request/prepare leg and read by the callback — the same idiom the FSD itself already uses elsewhere (§6.4.5, for a different pair) — with a bounded retry (3 attempts, 100/200/300ms) if the callback is processed before the mapping lands, matching the FSD's own out-of-order-arrival pattern (§6.4.8).
+- FXTRANSFER callback has the same shape of gap (no `PmtId` at all in the real capture, only `conversionId`, confirmed equal to `commitRequestId`) — **resolved the same way as QUOTE callback**, once confirmed: `cache.ts`'s id-map mechanism was generalized (`IdMapNamespace`: `'quote' | 'fxtransfer'`) rather than duplicated, so both callbacks share one implementation.
+
+- [x] Implement the classification-table lookup's second axis — `classifyCacheable` (`src/services/classification.service.ts`)
+- [x] Resolve the correlation anchor per event type — `extractDirectAnchor` (pure, direct-field cases) + `resolveAnchor` (`src/services/correlation.service.ts`, adds the id-map lookup + bounded retry for QUOTE and FXTRANSFER callbacks)
+- [x] Wire the unconditional cache write — `correlateEvent` orchestrates resolve-anchor → establish id-map (QUOTE/FXTRANSFER request legs only) → merge, for every event regardless of trigger status
+- [x] Write tests (Jest) covering every classification-table row, the anchor-resolution table (including both callbacks' race-then-resolve and exhausted-retry paths), and end-to-end `correlateEvent` for both QUOTE and FXTRANSFER — several seeded with the real DRPP transferId, not synthetic values
+- [ ] 🚩 NOT WIRED: same shape as US-PPA-04 — `correlateEvent` is built and tested but not called from any live request path yet, since routing to a trigger's translation story (US-PPA-08/09/10/11) still has nothing to route to (Epic 7)
+- [ ] 🚩 LIKELY UNREACHABLE IN PRACTICE: "unclassifiable combination" dead-lettering — ajv's ingress schema already constrains `eventType`/`msgType` to their enum values, so every combination reaching this step is already one of the 8 known pairs. Not implemented as a separate path for this reason; flagging honestly rather than pretending it's needed.
 
 ### US-PPA-06 — Accumulate Cacheable Data into the Correlation Cache
 
-- [ ] Implement the atomic read-modify-write against ValKey (Lua-scripted compare-and-merge — a plain read-then-write loses concurrent-replica updates), applied uniformly regardless of whether the event also triggers
-- [ ] Implement TTL calculation per FSD §9.3 (must account for MLA ingestion delay under Kafka lag, not just the Mojaloop expiration field)
-- [ ] Wire the hard-stop 503 path for a ValKey-unreachable condition at cache-write time (should not occur, since step 1 already gated on reachability — treat it as a hard-stop if it does anyway, not a silent skip)
-- [ ] Write tests (Jest, 95% coverage target) covering: concurrent-replica merge correctness for both trigger and non-trigger events, TTL expiry, and the ValKey-unreachable hard-stop
+- [x] Implement the atomic read-modify-write against ValKey — `mergeState` (`src/clients/cache.ts`), a Lua `EVAL` (`HSETNX` createdAt + `HSET` the one field this event owns + `EXPIRE`), applied uniformly regardless of whether the event also triggers. Verified against real ValKey (not just `ioredis-mock`): two sequential merges via the real `ioredis` client confirm `createdAt` survives a second `HSETNX` attempt and two different fields both land in the same entry.
+- [x] TTL: static config (`CACHE_CORRELATION_TTL_SECONDS`, default `300`) rather than the FSD's real formula (`max(expected transaction timeout, worst-case MLA→PPA transit + Kafka lag) + buffer`, §9.3) — deliberate simplification, on hold pending real DRPP transit/lag numbers; 300s covers any realistic COMESA cross-border window plus lag with headroom in the meantime.
+- [ ] 🚩 NOT WIRED: see US-PPA-05 above — same gate.
+- [x] Write tests (Jest) covering: first merge creates the entry, a second merge to a different field accumulates without disturbing the first, `createdAt` is preserved across merges (concurrent-replica-safe by construction — see `mergeState`'s doc comment for why per-field merges never conflict), and the field-less "touch only" path (TRANSFER events)
+- [ ] 🚩 DEFERRED: the ValKey-unreachable hard-stop at cache-write time isn't separately tested — step 1's existing reachability gate (US-PPA-02) already covers this in practice, and `mergeState` throws if the client was never initialized, but no dedicated test exercises a mid-write ValKey outage specifically
 
 ## Scripts
 
