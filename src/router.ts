@@ -3,6 +3,8 @@ import { isCacheReachable } from './clients/cache.js';
 import type { EventEnvelope } from './interfaces/event-envelope.js';
 import { ingressSchema, livenessSchema, readinessSchema } from './schemas/routes.js';
 import { checkLiveness, checkReadiness } from './services/health.service.js';
+import { loggerService } from './logger.js';
+import { processEnvelope } from './services/pipeline.service.js';
 import { isWriteAheadStoreReachable, writeAhead } from './services/write-ahead.service.js';
 
 /**
@@ -41,7 +43,18 @@ const acknowledge = async (req: FastifyRequest<{ Body: EventEnvelope }>, reply: 
     // Reachable at the check but the write itself failed - do not ack an
     // event that is not durably recorded (US-PPA-02 AC).
     reply.code(HTTP_SERVICE_UNAVAILABLE).send();
+    return;
   }
+
+  // Fire-and-forget, deliberately: MLA already has its 200, and this is the
+  // FSD's own intended shape (§6.3 step 2, "all processing from this point
+  // is async") - not something the ack should wait on. A failure here isn't
+  // lost: the entry stays `pending` and the startup sweep's bounded
+  // retry-then-dead-letter logic (US-PPA-02 addendum) picks it up on the
+  // next restart, using this same `processEnvelope` function.
+  processEnvelope(req.body).catch((err: unknown) => {
+    loggerService.error(`Post-ack processing failed for ${req.body.eventType}/${req.body.msgType} id=${req.body.id}`, err, 'acknowledge');
+  });
 };
 
 function Routes(fastify: FastifyInstance): void {

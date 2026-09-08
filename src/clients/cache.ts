@@ -113,6 +113,13 @@ export async function mergeState(
   return hashToState(anchor, flatToHash(flat));
 }
 
+/** Plain read of a leg's accumulated state, no merge - for US-PPA-07's domestic/cross-border check, which decides, it doesn't contribute data. */
+export async function getState(anchor: string): Promise<TransactionState> {
+  if (!client) throw new Error('Cache client is not initialized');
+  const hash = await client.hgetall(`${CORRELATION_KEY_PREFIX}${anchor}`);
+  return hashToState(anchor, hash);
+}
+
 export async function setIdMap(namespace: IdMapNamespace, id: string, anchor: string): Promise<void> {
   if (!client) throw new Error('Cache client is not initialized');
   await client.set(idMapKey(namespace, id), anchor, 'EX', configuration.cache.correlationTtlSeconds);

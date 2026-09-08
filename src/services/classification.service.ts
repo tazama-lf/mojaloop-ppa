@@ -41,38 +41,50 @@ function readStringPath(source: unknown, path: readonly string[]): string | unde
   return typeof current === 'string' && current !== '' ? current : undefined;
 }
 
-const END_TO_END_ID_PATH = ['CdtTrfTxInf', 'PmtId', 'EndToEndId'] as const;
+const TRANSACTION_ID_PATH = ['transactionId'] as const;
+const DETERMINING_TRANSFER_ID_PATH = ['determiningTransferId'] as const;
+const CONVERSION_TERMS_DETERMINING_TRANSFER_ID_PATH = ['conversionTerms', 'determiningTransferId'] as const;
 
 /**
  * Resolves the correlation anchor (transactionId/transferId, FSD §6.4.4)
- * directly from the envelope, where it's present. Confirmed field-by-field
- * against a real DRPP corridor capture (`DRPP_Kafka_E2E_Pack`), not just the
- * FSD's prose:
+ * directly from the envelope, where it's present.
+ *
+ * Field paths below are the FSPIOP-native ("transformedPayload"/"payload")
+ * body shape, confirmed directly with the MLA developer - not the ISO
+ * 20022-transformed shape the same Kafka record also happens to carry
+ * alongside it. That distinction matters: a single record can hold both
+ * representations, and only one of them is what MLA actually forwards as
+ * `envelope.body`. Cross-checked against a real DRPP corridor capture
+ * (`DRPP_Kafka_E2E_Pack`) to confirm the exact field names/paths below, not
+ * just the FSD's prose.
  *
  *  - TRANSFER (request AND callback): `envelope.id` IS the anchor already -
  *    MLA populates `id` as `transferId` for this eventType, and transferId
- *    is the anchor by definition (FSD §6.4.4). No body access needed.
- *  - QUOTE request, FXQUOTE (both legs), FXTRANSFER request: the anchor is
- *    at `body.CdtTrfTxInf.PmtId.EndToEndId`, confirmed present on all of
- *    these in the real capture.
+ *    is the anchor by definition (FSD §6.4.4). No body access needed,
+ *    regardless of which wire shape TRANSFER's body happens to be in.
+ *  - QUOTE request: `body.transactionId` (flat, top-level FSPIOP field).
+ *  - FXQUOTE (both legs): `body.conversionTerms.determiningTransferId`.
+ *  - FXTRANSFER request: `body.determiningTransferId` (flat, top-level) -
+ *    the same field IS the anchor here, which is also exactly the signal
+ *    US-PPA-07's domestic/cross-border discriminator checks for.
  *  - QUOTE callback, FXTRANSFER callback: neither carries the anchor
  *    anywhere in its own body (confirmed empirically - QUOTE callback has
- *    only its own `quoteId`; FXTRANSFER callback has no `PmtId` block at
- *    all, only `conversionId`, confirmed equal to `commitRequestId` i.e.
- *    `envelope.id` for this eventType). Both resolve through
- *    `correlation.service.ts`'s id-map side lookup instead - this function
- *    returns `undefined` for both, not a wrong answer.
+ *    only its own `quoteId`; FXTRANSFER callback's canonical body is the
+ *    ISO-transformed egress form, `{GrpHdr, TxInfAndSts}`, with no FSPIOP
+ *    identifiers at all). Both resolve through `correlation.service.ts`'s
+ *    id-map side lookup instead - this function returns `undefined` for
+ *    both, not a wrong answer.
  */
 export function extractDirectAnchor(envelope: Pick<EventEnvelope, 'eventType' | 'msgType' | 'id' | 'body'>): string | undefined {
   switch (envelope.eventType) {
     case EventType.Transfer:
       return envelope.id;
     case EventType.Quote:
-      return envelope.msgType === MsgType.Request ? readStringPath(envelope.body, END_TO_END_ID_PATH) : undefined;
+      return envelope.msgType === MsgType.Request ? readStringPath(envelope.body, TRANSACTION_ID_PATH) : undefined;
     case EventType.FxQuote:
-      return readStringPath(envelope.body, END_TO_END_ID_PATH);
+      return readStringPath(envelope.body, CONVERSION_TERMS_DETERMINING_TRANSFER_ID_PATH);
     case EventType.FxTransfer:
-      return envelope.msgType === MsgType.Request ? readStringPath(envelope.body, END_TO_END_ID_PATH) : undefined;
+      return envelope.msgType === MsgType.Request ? readStringPath(envelope.body, DETERMINING_TRANSFER_ID_PATH) : undefined;
   }
 }
 

@@ -33,7 +33,7 @@ describe('correlation.service', () => {
       const envelope = baseEnvelope({
         eventType: EventType.Quote,
         msgType: MsgType.Request,
-        body: { CdtTrfTxInf: { PmtId: { EndToEndId: ANCHOR } } },
+        body: { transactionId: ANCHOR },
       });
       expect(await resolveAnchor(envelope)).toBe(ANCHOR);
     });
@@ -80,7 +80,7 @@ describe('correlation.service', () => {
         id: 'quote-id-e2e',
         eventType: EventType.Quote,
         msgType: MsgType.Request,
-        body: { CdtTrfTxInf: { PmtId: { EndToEndId: anchor } } },
+        body: { transactionId: anchor },
       });
 
       const outcome = await correlateEvent(envelope);
@@ -102,7 +102,7 @@ describe('correlation.service', () => {
         id: 'commit-id-e2e',
         eventType: EventType.FxTransfer,
         msgType: MsgType.Request,
-        body: { CdtTrfTxInf: { PmtId: { EndToEndId: anchor } } },
+        body: { determiningTransferId: anchor },
       });
 
       const outcome = await correlateEvent(envelope);

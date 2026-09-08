@@ -4,6 +4,13 @@ import { mockRedis } from './helpers/cache-mock.js';
 import { mockPool } from './helpers/postgres-mock.js';
 
 const { buildApp } = await import('../src/clients/fastify.js');
+const { loggerService } = await import('../src/logger.js');
+
+/** Waits a few microtask/macrotask ticks for a fire-and-forget promise to settle. */
+const flush = async (): Promise<void> => {
+  await new Promise((resolve) => setImmediate(resolve));
+  await new Promise((resolve) => setImmediate(resolve));
+};
 
 describe('router', () => {
   let app: FastifyInstance;
@@ -47,9 +54,13 @@ describe('router', () => {
     it('acknowledges a valid envelope with 200 and durably persists it', async () => {
       const res = await app.inject({ method: 'POST', url, payload: validEnvelope });
       expect(res.statusCode).toBe(200);
+      // Existence only, not final status: the ack itself only guarantees the
+      // row was durably written before responding (US-PPA-02's own concern).
+      // What happens to it afterward is the fire-and-forget pipeline's
+      // outcome (US-PPA-04/05/06/07), tested in `pipeline.service.test.ts` -
+      // asserting a specific status here would race that background work.
       const { rows } = await mockPool.query('SELECT * FROM write_ahead WHERE id = $1', ['txn-1']);
       expect(rows).toHaveLength(1);
-      expect(rows[0].status).toBe('pending');
     });
 
     it('rejects a missing required field with 400 and dead-letters it with a synthetic id (US-PPA-03)', async () => {
@@ -89,6 +100,20 @@ describe('router', () => {
       spy.mockRestore();
       const { rows } = await mockPool.query('SELECT * FROM write_ahead WHERE id = $1', ['txn-1']);
       expect(rows).toHaveLength(0);
+    });
+
+    it('logs (but still 200s) when post-ack pipeline processing fails - the ack is not held hostage by it', async () => {
+      // A transactionId resolves an anchor, so correlateEvent goes on to call
+      // the (deliberately unimplemented in this mock) mergeState and throws -
+      // exercising the fire-and-forget `.catch()` in router.ts.
+      const errorSpy = jest.spyOn(loggerService, 'error').mockImplementation(() => {});
+      const res = await app.inject({ method: 'POST', url, payload: { ...validEnvelope, body: { transactionId: 'anchor-1' } } });
+      expect(res.statusCode).toBe(200);
+
+      await flush();
+
+      expect(errorSpy).toHaveBeenCalledWith(expect.stringContaining('Post-ack processing failed'), expect.any(Error), 'acknowledge');
+      errorSpy.mockRestore();
     });
 
     it('returns 503 when the write-ahead store is reachable but the write fails', async () => {

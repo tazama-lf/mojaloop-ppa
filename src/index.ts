@@ -4,8 +4,8 @@ import initializeFastifyClient, { destroyFastifyClient } from './clients/fastify
 import { destroyMetricsServer, initializeMetricsServer } from './clients/metrics-server.js';
 import { destroyPostgresClient, initializePostgresClient } from './clients/postgres.js';
 import { configuration } from './config.js';
-import type { EventEnvelope } from './interfaces/event-envelope.js';
 import { loggerService } from './logger.js';
+import { processEnvelope } from './services/pipeline.service.js';
 import { sweepPendingEntries } from './services/write-ahead.service.js';
 
 const EXIT_CODE_OK = 0;
@@ -13,18 +13,9 @@ const EXIT_CODE_ERROR = 1;
 
 let fastify: FastifyInstance;
 
-// TODO(Epic 7): replace with the real validate/dedupe/correlate/translate/
-// send-to-TMS pipeline once it exists. Until then every sweep attempt fails
-// on purpose - a crash-orphaned entry correctly converges to the DLQ after
-// `sweepMaxAttempts` restarts rather than being silently marked complete
-// without ever actually being processed.
-const reprocess = async (_envelope: EventEnvelope): Promise<void> => {
-  await Promise.reject(new Error('Epic 7 processing pipeline is not implemented yet'));
-};
-
 export const runServer = async (): Promise<void> => {
   await Promise.all([initializePostgresClient(), initializeCacheClient()]);
-  await sweepPendingEntries(reprocess);
+  await sweepPendingEntries(processEnvelope);
   await initializeMetricsServer();
   fastify = await initializeFastifyClient();
   await fastify.listen({ port: configuration.port, host: configuration.host });

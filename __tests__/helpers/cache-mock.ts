@@ -9,6 +9,11 @@ import RedisMock from 'ioredis-mock';
  */
 export const mockRedis = new RedisMock();
 
+/** Deliberately unimplemented: this helper only stubs the client's reachability interface (US-PPA-02), not its merge/lookup behaviour (US-PPA-05/06) - see `ioredis-package-mock.ts` for tests that need the real logic. */
+const notImplemented = (): never => {
+  throw new Error('cache-mock: merge/lookup behaviour is not implemented - use ioredis-package-mock.ts instead');
+};
+
 jest.unstable_mockModule('../../src/clients/cache.js', () => ({
   initializeCacheClient: async () => mockRedis,
   isCacheReachable: async () => {
@@ -20,4 +25,8 @@ jest.unstable_mockModule('../../src/clients/cache.js', () => ({
     }
   },
   destroyCacheClient: async () => {},
+  mergeState: notImplemented,
+  setIdMap: notImplemented,
+  getIdMap: notImplemented,
+  getState: notImplemented,
 }));
