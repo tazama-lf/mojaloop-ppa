@@ -20,20 +20,28 @@ translate to ISO 20022 → validate → send to TMS.**
 
 **Implemented today:** the ingress boundary (US-PPA-01), the write-ahead
 durability layer (US-PPA-02, including an auto-resume sweep addendum),
-envelope validation (US-PPA-03), and the full US-PPA-04/05/06/07 processing
-chain — idempotency, classification, correlation, and domestic/cross-border
-discrimination — wired into one real pipeline stage (`pipeline.service.ts`)
-that runs fire-and-forget after every ack, and is reused by the startup
-sweep. See [Todos](#todos) for the exact per-story breakdown, including
-what's intentionally deferred and why.
+envelope validation (US-PPA-03), and the US-PPA-05/06/07 processing chain —
+classification, correlation, and domestic/cross-border discrimination —
+wired into one real pipeline stage (`pipeline.service.ts`) that runs
+fire-and-forget after every ack, and is reused by the startup sweep.
+US-PPA-04's idempotency check-and-set is built and tested but deliberately
+not called from that stage yet — see the US-PPA-04 Todos addendum. All four
+Epic 8 translation stories are field-mapping-complete (US-PPA-08/09/10/11 —
+pain.001, pain.013, pacs.008, pacs.002), each pinning its own `MsgId`/
+`CreDtTm` and wired into the pipeline right up against the still-unbuilt
+validate/send wall. See [Todos](#todos) for the exact per-story breakdown,
+including what's intentionally deferred and why.
 
-**Not yet implemented:** translation to ISO 20022 and the send to TMS
-(Epic 7, US-PPA-08 onward). Every inbound envelope is durably persisted,
-acknowledged, correlated, classified, and (for TRANSFER) discriminated —
-but a genuine, non-duplicate, cross-border/non-TRANSFER trigger has nothing
-left to hand off to yet, so it deliberately stays `pending` until Epic 7
-lands. That's the remaining gap between "what this README describes as
-PPA's job" and "what's running right now."
+**Not yet implemented:** local schema validation (US-PPA-12) and the send to
+TMS (US-PPA-13, which is also where the idempotency claim now belongs, and
+where US-PPA-10's own post-send `transferId → {InstrId, EndToEndId}` write
+finally has something real to fire after). Every inbound envelope is durably
+persisted, acknowledged, correlated, classified, mapped to its Tazama
+message type, and (for TRANSFER) discriminated — but a genuine,
+non-duplicate, cross-border/non-TRANSFER trigger has nothing left to hand
+off to yet, so it deliberately stays `pending` until those land. That's the
+remaining gap between "what this README describes as PPA's job" and "what's
+running right now."
 
 ## Architecture
 
@@ -56,7 +64,9 @@ src/
 │   ├── idempotency.service.ts     # US-PPA-04's atomic check-and-set
 │   ├── discrimination.service.ts  # US-PPA-07: domestic vs. cross-border, silent discard
 │   ├── metrics.service.ts         # Prometheus counters (prom-client), starting with US-PPA-07's domestic-discard counter
-│   └── pipeline.service.ts        # Composes US-PPA-04/05/06/07 into one real post-ack stage
+│   ├── ilp.service.ts             # US-PPA-10: real ILP v4 packet decode (ilp-packet)
+│   ├── translation.service.ts     # US-PPA-08/09/10/11: pain.001/pain.013/pacs.008/pacs.002 field mapping + MsgId/CreDtTm pins
+│   └── pipeline.service.ts        # Composes US-PPA-05/06/07/08/09/10/11 into one real post-ack stage
 ├── interfaces/               # Shared TypeScript types, one file per domain
 └── schemas/                  # JSON Schema (envelope) + OpenAPI route schemas + DDL
 ```
@@ -122,15 +132,20 @@ budget (`WRITE_AHEAD_MAX_ATTEMPTS`) before falling to the DLQ. This is
 distinct from US-PPA-15's _manual_ DLQ replay, which is for entries that are
 genuinely broken, not merely crash-orphaned.
 
-**Pipeline wiring (composes US-PPA-04/05/06/07):** `pipeline.service.ts`'s
+**Pipeline wiring (composes US-PPA-05/06/07/08/09/10/11):** `pipeline.service.ts`'s
 `processEnvelope` is the one real post-persist stage, shared by both live
 traffic and the startup sweep's `reprocess` hook: correlate/merge (US-PPA-06) →
-classify the trigger (US-PPA-05) → idempotency claim (US-PPA-04) → domestic/
-cross-border discrimination for TRANSFER (US-PPA-07). Each non-error outcome
-resolves the write-ahead entry; only a genuine surviving trigger (non-duplicate,
-non-domestic) is left `pending` and throws, since there is still nothing to
-translate/send it to (Epic 7) — the sweep's own bounded retry-then-DLQ budget
-is what decides that entry's fate, not this stage.
+classify the trigger (US-PPA-05) → domestic/cross-border discrimination for
+TRANSFER (US-PPA-07) → field-mapping for whichever message type the trigger
+produces (pain.001/pain.013/pacs.008/pacs.002 — US-PPA-08/09/10/11, all four
+Tazama message types Epic 8 covers). US-PPA-04's idempotency claim is
+deliberately **not** called from here — see the US-PPA-04 Todos addendum
+below for why; it belongs immediately around the still-unbuilt TMS send
+instead. Each non-error outcome resolves the write-ahead entry; only a
+genuine surviving trigger (non-domestic) is left `pending` and throws past
+the mapping step, since there is still nothing to locally validate/send it
+with (US-PPA-12/13) — the sweep's own bounded retry-then-DLQ budget is what
+decides that entry's fate, not this stage.
 
 Called from `router.ts` **fire-and-forget, after** the 200 ack — a deliberate
 choice, not a default: MLA already has its ack, and the FSD's own async design
@@ -322,8 +337,12 @@ Scope correction along the way: this check applies only to **trigger** events (Q
 - [x] TTL: rows are never purged — Postgres, not ValKey, so there's no eviction-driven risk to guard against, and "never expires" trivially satisfies "must exceed the widest re-delivery window". Revisit only if table growth becomes an operational concern.
 - [x] Write tests (Jest) covering: first event of a pair claimed, a repeat dropped, a transfer terminal-state repeat with a different `TxSts` still dropped (the key is blind to `TxSts` by design — it lives in the envelope body, not the key), different `isoMessageType`s for the same `id` are distinct pairs, and a concurrent-replica race resolving to exactly one winner
 - [x] Real-Postgres smoke test: confirmed `processed_pairs` (composite PK `(id, iso_message_type)`) is created at boot against `docker-compose.yml`
-- [x] WIRED: `claimTriggerOnce`/`classifyTrigger` are called from `pipeline.service.ts`'s `processEnvelope`, the real post-ack stage shared by `router.ts` (fire-and-forget) and the startup sweep's `reprocess` hook. What's still missing is only the translation stage itself (Epic 7) — a surviving, genuine trigger is left `pending` and throws, deliberately, since there's nothing to hand it to yet.
+- [x] WIRED (partial — see addendum below): `classifyTrigger` is called from `pipeline.service.ts`'s `processEnvelope`, the real post-ack stage shared by `router.ts` (fire-and-forget) and the startup sweep's `reprocess` hook. `claimTriggerOnce` itself is deliberately **not** called from there — see below.
 - [ ] 🚩 DEFERRED: confirming with the Mojaloop Partner whether conflicting terminal states can actually occur on COMESA's DRPP — external/upstream confirmation, not resolvable from this repo
+
+**Addendum — claim ordering vs. crash recovery.** `claimTriggerOnce` was initially wired into `pipeline.service.ts` right after `classifyTrigger`, before any translation existed. That's wrong: FSD §6.6 frames this set as existing "to avoid inserting duplicate transaction history into Tazama's graph" on a resend — i.e. the claim should represent a message actually having been **sent**, not a decision to process one. Claiming this early meant a crash between the claim and the (still nonexistent) send would leave the entry `pending`; the startup sweep's retry would then find the pair already claimed — indistinguishable from a genuine duplicate — and silently mark the entry `completed` with no message ever sent. No DLQ entry, no alert, transaction lost.
+
+Fixed by moving the call site: `claimTriggerOnce` is no longer invoked from `pipeline.service.ts` at all. It now belongs immediately around the actual TMS send (US-PPA-13) — claim, send, release the claim on a failed send so a retry can still send — which doesn't exist yet. `idempotency.service.ts`'s own function and tests are unaffected; only its call site moved (out, pending US-PPA-13). See `pipeline.service.ts`'s doc comment for the full reasoning.
 
 ### US-PPA-05 — Classify Each Event's Trigger and Caching Behaviour
 
@@ -389,7 +408,64 @@ A domestic discard calls `resolveWriteAhead`, not just the counter — leaving t
 - [x] Implement the silent-discard path for domestic transfers (no TMS message, no DLQ entry, no alert — `discriminateTransfer` increments `domesticTransferDiscardedCounter` and resolves the write-ahead entry)
 - [x] Write tests (Jest) covering: cross-border via `fxQuote`, via `fxQuoteCallback`, via the race case (`fxTransfer.determiningTransferId` present, FX-quote state absent), domestic (nothing cached), and domestic-despite-`fxTransfer`-cached-without-`determiningTransferId`
 - [x] Resolve whether FXTRANSFER should reach this discriminator at all (R-21) — no: FXTRANSFER never trigger-classifies in this codebase, so it never reaches this step; scoped to TRANSFER only
-- [x] WIRED: `discriminateTransfer` is called from `pipeline.service.ts`'s `processEnvelope` for TRANSFER events, after the idempotency claim — see the Architecture section's "Pipeline wiring" note.
+- [x] WIRED: `discriminateTransfer` is called from `pipeline.service.ts`'s `processEnvelope` for TRANSFER events, after trigger classification — see the Architecture section's "Pipeline wiring" note.
+
+### US-PPA-08 — Translate Quote Request to pain.001.001.11
+
+Scoped to mapping + same-step cache-write only for this pass — local schema validation (US-PPA-12) and the TMS send (US-PPA-13) don't exist yet, so `pipeline.service.ts`'s Epic 7 wall narrows to "no validator/sender exists yet" rather than being resolved here. `GrpHdr.MsgId`/`CreDtTm` pin into the existing correlation cache (`TransactionState`) rather than a separate store, reusing US-PPA-05/06's TTL and lifecycle as-is.
+
+This story is what first surfaced the US-PPA-04 claim-ordering issue (see that story's addendum above) — pain.001 is the first real work done past trigger classification, so it's the first thing that would have exercised the crash-recovery gap. Fixed at the US-PPA-04 level before this story's own logic was built on top of it.
+
+- [x] Implement the pain.001 field-mapping — `src/services/translation.service.ts`'s `buildPain001`: payer identity (`personalInfo.complexName`/`dateOfBirth`) → `Dbtr`/`InitgPty`; amount/amountType → `Amt.InstdAmt`; cached FXQUOTE **callback** (agreed rate, both amounts known — see addendum below) → `Amt.EqvtAmt.{Amt, CcyOfTrf, XchgRateInf}`; `quoteId` → `PmtInfId`; `transactionId` → `PmtId.EndToEndId` (no `PmtId.InstrId` on this message, R-20)
+- [x] Implement the `Cdtr.Nm` → payee-MSISDN fallback (FSD Open Item #4 — confirmed correct behaviour, not a gap) — `resolveCreditorName`
+- [x] Generate and pin `GrpHdr.MsgId` (ULID, via the `ulid` package) + `GrpHdr.CreDtTm` at first assembly into the correlation cache (`TransactionState.pain001Pin`); reuse verbatim on retry, never regenerate (FSD §6.5.4) — `resolvePain001Pin`
+- [x] Same-step cache write: already satisfied by US-PPA-06's existing behaviour — `classifyCacheable` caches the QUOTE request's **whole body** under `state.quote` (not a curated subset), so payer identity/`transactionType`/`note` are already available to US-PPA-10 without new code
+- [ ] 🚩 R-13 (unconfirmed): `Amt.InstdAmt`'s correct source for `amountType: RECEIVE` is unconfirmed against the FSD. Implemented for the request's own `amount` field regardless of `amountType` for now (matches the SEND case verified against FSD §7); RECEIVE correctness unconfirmed, not guessed further
+- [ ] 🚩 Field-direction flag (new, unconfirmed): `EqvtAmt.CcyOfTrf`/`XchgRateInf.UnitCcy` are a best-effort ISO 20022 reading — no full worked pain.001 JSON sample exists in the FSD to verify direction against (unlike pacs.008's §7 sample). Worth confirming once US-PPA-12's real schema validation or a Tazama-side worked example is available. See `translation.service.ts`'s `buildEqvtAmt` doc comment
+- [x] Wired into `pipeline.service.ts`: the QUOTE-request branch now calls `resolvePain001Pin` + `buildPain001` before the Epic 7 throw — narrows the wall, doesn't remove it (validation/send still don't exist)
+- [x] Write tests (Jest) — `translation.service.test.ts`: full field mapping against FSD §7's worked example (DRPP-GP-01) with exact numbers, the MSISDN fallback, `MsgId`/`CreDtTm` pin-and-reuse-on-retry, FXQUOTE-callback-present vs. request-only vs. absent, and the FX-linkage-present-but-no-callback degraded/audit-log case
+- [ ] 🚩 NOT WIRED (partial, by design): validation and send-to-TMS remain stubbed pending US-PPA-12/US-PPA-13 — this story only narrows, not removes, the Epic 7 wall
+- [ ] 🚩 Not schema-complete (deliberate): `Pain001Message` (`src/interfaces/translation.ts`) only carries the fields this story's AC names. Tazama's real pain.001 schema requires more (`PmtMtd`, `ReqdAdvcTp`, `ReqdExctnDt`, `ChrgBr`, `PmtTpInf`, `RgltryRptg`, `SplmtryData`, full `DbtrAcct`/`DbtrAgt`/`CdtrAgt`/`CdtrAcct` identifiers, among others) — left out rather than filled with invented values; US-PPA-12's validation pass should surface the true remaining gap, not a guess made here
+
+**Addendum — `EqvtAmt` sources from the FXQUOTE callback, not the request.** The FX quote request (`POST /fxQuotes`) body carries `sourceAmount` but only the _currency_ of `targetAmount` — the agreed amount on both sides is only known once the FXP responds (FSD §7: "targetAmount has no amount yet; only the currency is known at request time"). `buildEqvtAmt` reads `state.fxQuoteCallback`, not `state.fxQuote`, for that reason — using the request alone would either omit `EqvtAmt` (undercounting genuine FX cases) or, worse, silently produce a `targetAmount` of zero.
+
+### US-PPA-09 — Translate Quote Callback to pain.013.001.09
+
+- [x] Implement the pain.013 field-mapping — `buildPain013`: `payeeReceiveAmount`/`payeeFspFee`/`payeeFspCommission` (when present) → `CdtTrfTxInf.SplmtryData.Envlp.Doc.{PyeeRcvAmt, PyeeFinSvcsPrvdrFee, PyeeFinSvcsPrvdrComssn}`; `expiration` → `PmtInf.XpryDt.DtTm`
+- [x] Implement `ChrgBr` sourcing — `resolveChrgBr`: not a flat field on the callback body; read from `extensionList.extension` (key `CdtTrfTxInf.ChrgBr`). Absent when the key isn't present, not defaulted to a guessed value (e.g. `DEBT`)
+- [x] `GrpHdr.MsgId`/`CreDtTm`: PPA-generated and pinned via the same `resolvePin` mechanism as pain.001 (factored into one shared helper, keyed by message type) — never copied from the callback's `extensionList`, even though one is present on the wire
+- [x] `XchgRateInf` correctly absent from pain.013 (no such element in Tazama's schema, and `Pain013Message`'s own type has no field for it) — not carried through even when cached FX data exists
+- [x] Same-step cache write: already satisfied by existing US-PPA-06 behaviour, same as US-PPA-08 — `classifyCacheable` already caches the QUOTE callback's whole body under `state.quoteCallback`
+- [x] Wired into `pipeline.service.ts`'s QUOTE-callback branch, narrowing the Epic 7 wall the same way US-PPA-08 did
+- [x] Write tests (Jest) — `translation.service.test.ts`: field mapping against FSD §7's worked quote-callback example, the `extensionList` `ChrgBr` lookup (present and absent), `PyeeFinSvcsPrvdrComssn`'s presence being conditional, and `MsgId`/`CreDtTm` pin-and-reuse independent of `pain001Pin`
+- [ ] 🚩 OUT OF SCOPE for this pass: the FSD §6.4.6 timeout-log/dual-flag behaviour (R-32) and the explicit "pain.013 is never synthesized" prohibition (R-04) — both are cross-cutting error-handling/audit concerns spanning multiple stories, not specific to pain.013's own field assembly; belong with a dedicated audit-log/error-handling pass, not built ad hoc here
+
+### US-PPA-10 — Translate Transfer Prepare to pacs.008.001.10
+
+- [x] Implement ILP packet decoding — new `src/services/ilp.service.ts`, backed by the real `ilp-packet` library, not a hand-rolled binary parser. Decodes the three-layer chain FSD §7 describes (base64url → binary ILP v4 Prepare → the packet's own `data` field, itself base64url again → the embedded JSON) — see its doc comment for why this exact chain can't be verified byte-for-byte against the FSD's own (truncated) sample, only round-trip-tested against a self-constructed packet (`ilp.service.test.ts`)
+- [x] Implement the field-mapping table — `buildPacs008`, closer to schema-complete than pain.001/013 since this message has a full worked JSON sample (FSD §7) to build against directly, not just the AC's summary list: PREPARE event fields, cached Quote request/callback fields, cached FX-quote-callback fields, PPA-generated constants/sentinels (`RgltryRptg`, `Glctn: {0,0}`, `Cdtr`/payer-fallback `BirthDt: 1900-01-01`, `CityOfBirth: Unknown`, `CtryOfBirth: ZZ`)
+- [x] `Cdtr`/`CdtrAcct` sourced from the decoded ILP packet's payee identity (R-30) — MSISDN only, not a name (see the addendum below on why, despite §7's own sample showing a name)
+- [x] Agent identifiers via `FinInstnId.ClrSysMmbId.MmbId` — sourced directly from the prepare's own flat `payerFsp`/`payeeFsp` fields, not Mojaloop's `FinInstnId.Othr.Id` extension convention
+- [x] Log (not silently accept) discrepancy between the ILP packet's advisory `transactionType.initiatorType` and the quote request's authoritative one — reproduces the exact conflict FSD §7's own worked example documents (BUSINESS vs. CONSUMER)
+- [x] `Purp.Cd` resolution: only one `{scenario, initiatorType} → code` mapping is confirmed by the FSD (`TRANSFER`/`CONSUMER` → `MP2P`) — implemented as a small lookup table with that one entry; anything else is logged and left unmapped rather than guessed at a translation rule the FSD never states
+- [ ] 🚩 Partial (not the full FSD §6.4.3 table): only two degraded cases are implemented explicitly — missing/undecodable `ilpPacket` (whole message degrades: no `transactionId`/payee identity) and no cached FX-quote callback (`InstdAmt`/`XchgRate` both omitted, matching pain.001's `EqvtAmt` pattern). Other rows of §6.4.3's table (e.g. quote callback never cached) aren't separately handled — fields from a missing cache source come back empty/absent naturally (the same `readString`/`readMoney` helpers already return `undefined` for absent sources), but no dedicated audit-log flag exists yet for each specific row
+- [ ] 🚩 DEFERRED: the post-send correlation-state write (`transferId → {InstrId, EndToEndId}`, needed by US-PPA-11) is specified as happening "after the pacs.008 is sent successfully" — there is no real send yet (US-PPA-13), so this can't genuinely fire on this pass. Field-mapping is built and tested standalone; the write itself waits for real send, same wall as US-PPA-08's validation/send gap
+- [x] Write tests (Jest) — `translation.service.test.ts` + `ilp.service.test.ts`: the full mapping checked field-by-field against FSD §7's worked pacs.008 JSON (including the documented initiatorType conflict), the ILP decode/round-trip and its failure path, the domestic-currency (no FX callback) case, and pin-and-reuse
+- [ ] 🚩 OUT OF SCOPE for this pass: R-35's regression AC (asserting `EndToEndId`/`Dbtr`/`Cdtr`/`DbtrAcct`/`CdtrAcct` presence) and R-32's dual-flag extension — both are testing/audit refinements layered on top of the mapping itself, not the mapping's own correctness; the underlying mapping is covered by this story's own tests
+- [x] Wired into `pipeline.service.ts`'s TRANSFER-request branch (after domestic/cross-border discrimination), narrowing the Epic 7 wall the same way US-PPA-08/09 did
+
+**Addendum — `Cdtr.Nm`/`CdtrAcct.Nm` diverge from FSD §7's own worked sample.** That sample shows a real payee name ("Chikondi Banda") sourced from a `PUT /parties` capture — but the same document elsewhere flags that capture as not a real Kafka event this pipeline consumes at all (Open Item #4, confirmed no MSISDN-keyed party cache exists, §6.4.3/§6.4.4). No reliable payee-name source exists per that same open item, so both fields degrade to the payee's MSISDN (from the decoded ILP packet) instead — the identical pattern pain.001's `Cdtr.Nm` already uses. A known, deliberate deviation from the literal sample value, not a bug; flagged in `buildPacs008`'s own doc comment too.
+
+### US-PPA-11 — Translate Final-State Event to pacs.002.001.12
+
+- [x] Implement `TxSts` translation — `translateTxSts` (COMMITTED→ACSC, ABORTED→RJCT, RESERVED→ACSP; error callback→RJCT, checked before this is even reached) and the rest of the field mapping (`AccptncDtTm`, `InstgAgt`/`InstdAgt` from fspiop headers — direction reverses relative to pacs.008 — `ChrgsInf`)
+- [x] Implement identifier resolution — `resolveOriginalIds`, against the cached pacs.008 mapping US-PPA-10 is meant to write
+- [ ] 🚩 DEFERRED (depends on US-PPA-10's own deferred item above): since US-PPA-10 can't yet write the real `transferId → {InstrId, EndToEndId}` mapping (no real send exists), this story's identifier resolution has nothing genuine to resolve against in the live pipeline yet — it comes back empty and logged. The resolution function itself is built and tested against an injected `pacs008SentIds` (a new read-side-only `TransactionState` field — see its doc comment), so its own logic is verified independently of the write that's still missing
+- [x] `GrpHdr.MsgId`/`CreDtTm`: PPA-generated and pinned via the same shared `resolvePin` mechanism as pain.001/013/pacs.008, never copied from the fulfil's `extensionList.GrpHdr.MsgId` even though present on the wire (FSD §6.5.4 — the story correctly follows this over §6.4.3's contradicting table, R-11 is an FSD-owed fix, not a story issue)
+- [x] Error-callback path: `TxSts = RJCT`, `ChrgsInf = []`, `AccptncDtTm` absent, error code/description logged only (no `StsRsnInf` field exists in Tazama's schema) — same `buildPacs002` handles both the fulfil and error-callback cases, matching `classifyTrigger`'s existing collapse of both onto TRANSFER+callback
+- [x] Write tests (Jest) — `translation.service.test.ts`: full mapping against FSD §7's worked pacs.002 example, `COMMITTED`/`ABORTED`/`RESERVED` translation (`it.each`), an unrecognised-`transferState` case (omitted, not guessed), the error-callback path, and the empty-identifiers case when no `pacs008SentIds` is cached
+- [x] Wired into `pipeline.service.ts`'s TRANSFER-callback branch, narrowing the Epic 7 wall the same way US-PPA-08/09/10 did
+- [ ] 🚩 OUT OF SCOPE for this pass: the "never synthesize a pacs.002" prohibition (R-04, cross-cutting) and folding this story together with US-PPA-16 (R-34, a scoping decision for the story doc, not this codebase)
 
 ## Scripts
 

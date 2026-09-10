@@ -66,12 +66,31 @@ const flatToHash = (flat: string[]): Record<string, string> => {
   return hash;
 };
 
+interface Pin {
+  msgId: string;
+  creDtTm: string;
+}
+
+/** One pinned `{msgId, creDtTm}` field per translated message type (US-PPA-08/09/10/11) - see `TransactionState`'s doc comment for why each gets its own field rather than a shared map. */
+const PIN_FIELDS = ['pain001Pin', 'pain013Pin', 'pacs008Pin', 'pacs002Pin'] as const;
+
+/** Parses whichever pin fields are actually present in the hash into a partial record, keyed by field name. */
+function parsePins(hash: Record<string, string | undefined>): Partial<Record<(typeof PIN_FIELDS)[number], Pin>> {
+  const pins: Partial<Record<(typeof PIN_FIELDS)[number], Pin>> = {};
+  for (const field of PIN_FIELDS) {
+    const value = parseField(hash[field]) as Pin | undefined;
+    if (value !== undefined) pins[field] = value;
+  }
+  return pins;
+}
+
 const hashToState = (key: string, hash: Record<string, string | undefined>): TransactionState => {
   const quote = parseField(hash.quote);
   const quoteCallback = parseField(hash.quoteCallback);
   const fxQuote = parseField(hash.fxQuote);
   const fxQuoteCallback = parseField(hash.fxQuoteCallback);
   const fxTransfer = parseField(hash.fxTransfer);
+  const pins = parsePins(hash);
   return {
     key,
     correlationId: hash.correlationId ?? '',
@@ -82,6 +101,7 @@ const hashToState = (key: string, hash: Record<string, string | undefined>): Tra
     ...(fxQuote === undefined ? {} : { fxQuote }),
     ...(fxQuoteCallback === undefined ? {} : { fxQuoteCallback }),
     ...(fxTransfer === undefined ? {} : { fxTransfer }),
+    ...pins,
   };
 };
 
