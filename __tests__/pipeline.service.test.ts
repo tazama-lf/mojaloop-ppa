@@ -23,6 +23,11 @@ const statusOf = async (id: string): Promise<string> => {
   return rows[0]?.status;
 };
 
+const errorOf = async (id: string): Promise<{ code: string; description: string } | undefined> => {
+  const { rows } = await mockPool.query('SELECT error FROM write_ahead WHERE id = $1', [id]);
+  return rows[0]?.error;
+};
+
 describe('pipeline.service', () => {
   beforeEach(async () => {
     await initializeCacheClient();
@@ -65,7 +70,7 @@ describe('pipeline.service', () => {
     expect(await statusOf('transfer-domestic-1')).toBe('completed');
   });
 
-  it('leaves a cross-border TRANSFER pending and throws - nothing exists yet to translate/send it (Epic 7)', async () => {
+  it("dead-letters a cross-border TRANSFER whose assembled pacs.008 fails local schema validation (US-PPA-12) - today's real, already-documented gap", async () => {
     // Cross-border status isn't read from the TRANSFER's own body - it comes
     // from a *previously cached* FXTRANSFER's `determiningTransferId` under
     // the same anchor (discrimination.service.ts's `isCrossBorder`). Seed
@@ -86,19 +91,25 @@ describe('pipeline.service', () => {
     });
     await writeAhead(envelope);
 
-    await expect(processEnvelope(envelope)).rejects.toThrow('Epic 7 translation pipeline is not implemented yet');
-    expect(await statusOf('transfer-crossborder-1')).toBe('pending');
+    // No cached quote/quoteCallback here - this codebase's own pacs.008
+    // mapping isn't schema-complete yet (README's US-PPA-10 Todos already
+    // flag this), so validation genuinely fails - a real dead-letter, not a
+    // retry candidate (see pipeline.service.ts's doc comment for why).
+    await expect(processEnvelope(envelope)).resolves.toBeUndefined();
+    expect(await statusOf('transfer-crossborder-1')).toBe('failed');
+    expect(await errorOf('transfer-crossborder-1')).toMatchObject({ code: 'LOCAL_VALIDATION_FAILED' });
   });
 
-  it('leaves a non-TRANSFER trigger pending and throws - nothing exists yet to translate/send/claim it (Epic 7)', async () => {
+  it("dead-letters a QUOTE-request trigger whose assembled pain.001 fails local schema validation (US-PPA-12) - today's real, already-documented gap", async () => {
     const envelope = baseEnvelope({ id: 'quote-trigger-1', body: { transactionId: 'anchor-trigger-1' } });
     await writeAhead(envelope);
 
-    await expect(processEnvelope(envelope)).rejects.toThrow('Epic 7 translation pipeline is not implemented yet');
-    expect(await statusOf('quote-trigger-1')).toBe('pending');
+    await expect(processEnvelope(envelope)).resolves.toBeUndefined();
+    expect(await statusOf('quote-trigger-1')).toBe('failed');
+    expect(await errorOf('quote-trigger-1')).toMatchObject({ code: 'LOCAL_VALIDATION_FAILED' });
   });
 
-  it('reaches pain.013 assembly for a QUOTE callback trigger and still throws at the same Epic 7 wall (US-PPA-09)', async () => {
+  it("dead-letters a QUOTE-callback trigger whose assembled pain.013 fails local schema validation (US-PPA-12) - today's real, already-documented gap", async () => {
     // The QUOTE callback can't resolve its own anchor - it needs the id-map the request leg writes.
     const request = baseEnvelope({ id: 'quote-cb-1', body: { transactionId: 'anchor-cb-1' } });
     await writeAhead(request);
@@ -111,8 +122,9 @@ describe('pipeline.service', () => {
     });
     await writeAhead(callback);
 
-    await expect(processEnvelope(callback)).rejects.toThrow('Epic 7 translation pipeline is not implemented yet');
-    expect(await statusOf('quote-cb-1')).toBe('pending');
+    await expect(processEnvelope(callback)).resolves.toBeUndefined();
+    expect(await statusOf('quote-cb-1')).toBe('failed');
+    expect(await errorOf('quote-cb-1')).toMatchObject({ code: 'LOCAL_VALIDATION_FAILED' });
   });
 
   it('reaches pacs.002 assembly for a cross-border TRANSFER callback trigger and still throws at the same Epic 7 wall (US-PPA-11)', async () => {
@@ -134,5 +146,86 @@ describe('pipeline.service', () => {
 
     await expect(processEnvelope(callback)).rejects.toThrow('Epic 7 translation pipeline is not implemented yet');
     expect(await statusOf('transfer-cb-crossborder-1')).toBe('pending');
+  });
+
+  it('dead-letters a schema-valid pacs.008 that fails the R-35 field-completeness check (no ilpPacket - EndToEndId/Cdtr.Nm/CdtrAcct.Nm empty)', async () => {
+    const anchor = 'anchor-completeness-1';
+
+    const quoteRequest = baseEnvelope({
+      id: anchor,
+      body: {
+        transactionId: anchor,
+        quoteId: 'q1',
+        amount: { currency: 'ZMW', amount: '1' },
+        payer: {
+          partyIdInfo: { partyIdentifier: '16665551002' },
+          personalInfo: { complexName: { firstName: 'First', lastName: 'Last' }, dateOfBirth: '1984-01-01' },
+          name: 'Display-Test',
+        },
+        payee: { partyIdInfo: { partyIdentifier: '16665551001' } },
+        transactionType: { scenario: 'TRANSFER', initiatorType: 'CONSUMER' },
+        note: 'test',
+      },
+    });
+    await writeAhead(quoteRequest);
+    await processEnvelope(quoteRequest).catch(() => {}); // pain.001 dead-letters (expected, unrelated to this test) - the merge into `quote` still happens.
+
+    const quoteCallback = baseEnvelope({
+      id: anchor,
+      msgType: 'callback' as EventEnvelope['msgType'],
+      body: {
+        payeeFspFee: { currency: 'ZMW', amount: '0' },
+        extensionList: {
+          extension: [
+            { key: 'CdtTrfTxInf.ChrgBr', value: 'CRED' },
+            { key: 'GrpHdr.SttlmInf.SttlmMtd', value: 'CLRG' },
+          ],
+        },
+      },
+    });
+    await writeAhead(quoteCallback);
+    await processEnvelope(quoteCallback).catch(() => {}); // pain.013 dead-letters (expected, unrelated) - `quoteCallback` still merges.
+
+    const fxQuoteCallback = baseEnvelope({
+      id: 'fxquote-cb-1',
+      eventType: 'FXQUOTE' as EventEnvelope['eventType'],
+      msgType: 'callback' as EventEnvelope['msgType'],
+      body: {
+        conversionTerms: {
+          determiningTransferId: anchor,
+          sourceAmount: { currency: 'MWK', amount: '60' },
+          targetAmount: { currency: 'ZMW', amount: '1' },
+        },
+      },
+    });
+    await writeAhead(fxQuoteCallback);
+    await processEnvelope(fxQuoteCallback);
+    expect(await statusOf('fxquote-cb-1')).toBe('completed');
+
+    // No ilpPacket - EndToEndId/Cdtr.Nm/CdtrAcct.Nm all come back empty, but
+    // every other required field is now cached, so this is schema-*valid*
+    // (empty strings still satisfy "type": "string") and only the R-35
+    // completeness check catches it.
+    const transferPrepare = baseEnvelope({
+      id: anchor,
+      eventType: 'TRANSFER' as EventEnvelope['eventType'],
+      body: {
+        transferId: anchor,
+        payerFsp: 'test-mwk-dfsp',
+        payeeFsp: 'test-zmw-dfsp',
+        amount: { currency: 'ZMW', amount: '1' },
+        expiration: '2025-01-01T00:00:00Z',
+      },
+    });
+    await writeAhead(transferPrepare);
+
+    await expect(processEnvelope(transferPrepare)).resolves.toBeUndefined();
+    expect(await statusOf(anchor)).toBe('failed');
+    const error = await errorOf(anchor);
+    expect(error).toMatchObject({ code: 'LOCAL_VALIDATION_FAILED' });
+    expect(error?.description).toContain('field-completeness check failed');
+    expect(error?.description).toContain('PmtId.EndToEndId');
+    expect(error?.description).toContain('Cdtr.Nm');
+    expect(error?.description).toContain('CdtrAcct.Nm');
   });
 });

@@ -28,20 +28,28 @@ US-PPA-04's idempotency check-and-set is built and tested but deliberately
 not called from that stage yet — see the US-PPA-04 Todos addendum. All four
 Epic 8 translation stories are field-mapping-complete (US-PPA-08/09/10/11 —
 pain.001, pain.013, pacs.008, pacs.002), each pinning its own `MsgId`/
-`CreDtTm` and wired into the pipeline right up against the still-unbuilt
-validate/send wall. See [Todos](#todos) for the exact per-story breakdown,
-including what's intentionally deferred and why.
+`CreDtTm`. US-PPA-12's local validation against Tazama's real pinned ajv
+schemas (plus the pacs.008 field-completeness check, R-35) now runs
+immediately after each mapping, before anything reaches the still-unbuilt
+send step — a genuine validation failure is a real, immediate dead-letter,
+not a retry candidate. See [Todos](#todos) for the exact per-story
+breakdown, including what's intentionally deferred and why.
 
-**Not yet implemented:** local schema validation (US-PPA-12) and the send to
-TMS (US-PPA-13, which is also where the idempotency claim now belongs, and
-where US-PPA-10's own post-send `transferId → {InstrId, EndToEndId}` write
-finally has something real to fire after). Every inbound envelope is durably
-persisted, acknowledged, correlated, classified, mapped to its Tazama
-message type, and (for TRANSFER) discriminated — but a genuine,
-non-duplicate, cross-border/non-TRANSFER trigger has nothing left to hand
-off to yet, so it deliberately stays `pending` until those land. That's the
-remaining gap between "what this README describes as PPA's job" and "what's
-running right now."
+**Not yet implemented:** the send to TMS (US-PPA-13, which is also where the
+idempotency claim now belongs, and where US-PPA-10's own post-send
+`transferId → {InstrId, EndToEndId}` write finally has something real to
+fire after). Every inbound envelope is durably persisted, acknowledged,
+correlated, classified, mapped to its Tazama message type, discriminated
+(for TRANSFER), and locally validated — a genuine, non-duplicate,
+cross-border/non-TRANSFER trigger that passes validation still has nothing
+left to hand off to, so it deliberately stays `pending` until US-PPA-13
+lands. One real, expected consequence of US-PPA-12 actually running:
+this codebase's own pain.001/pain.013/pacs.008 mapping isn't schema-complete
+yet (flagged under those stories' own Todos), so today's real traffic for
+those three message types now dead-letters at the validation step rather
+than reaching the `pending` wall — the validator correctly surfacing an
+already-known gap, not a new bug. That's the remaining gap between "what
+this README describes as PPA's job" and "what's running right now."
 
 ## Architecture
 
@@ -66,9 +74,12 @@ src/
 │   ├── metrics.service.ts         # Prometheus counters (prom-client), starting with US-PPA-07's domestic-discard counter
 │   ├── ilp.service.ts             # US-PPA-10: real ILP v4 packet decode (ilp-packet)
 │   ├── translation.service.ts     # US-PPA-08/09/10/11: pain.001/pain.013/pacs.008/pacs.002 field mapping + MsgId/CreDtTm pins
-│   └── pipeline.service.ts        # Composes US-PPA-05/06/07/08/09/10/11 into one real post-ack stage
+│   ├── validation.service.ts      # US-PPA-12: local validation against pinned Tazama ajv schemas + pacs.008 field-completeness check
+│   └── pipeline.service.ts        # Composes US-PPA-05/06/07/08/09/10/11/12 into one real post-ack stage
 ├── interfaces/               # Shared TypeScript types, one file per domain
-└── schemas/                  # JSON Schema (envelope) + OpenAPI route schemas + DDL
+└── schemas/
+    ├── tms/                   # Pinned Tazama ajv schemas (US-PPA-12), vendored verbatim from tms-service
+    └── ...                    # JSON Schema (envelope) + OpenAPI route schemas + DDL
 ```
 
 **Ingress (US-PPA-01):** four per-action POST endpoints
@@ -132,19 +143,25 @@ budget (`WRITE_AHEAD_MAX_ATTEMPTS`) before falling to the DLQ. This is
 distinct from US-PPA-15's _manual_ DLQ replay, which is for entries that are
 genuinely broken, not merely crash-orphaned.
 
-**Pipeline wiring (composes US-PPA-05/06/07/08/09/10/11):** `pipeline.service.ts`'s
+**Pipeline wiring (composes US-PPA-05/06/07/08/09/10/11/12):** `pipeline.service.ts`'s
 `processEnvelope` is the one real post-persist stage, shared by both live
 traffic and the startup sweep's `reprocess` hook: correlate/merge (US-PPA-06) →
 classify the trigger (US-PPA-05) → domestic/cross-border discrimination for
 TRANSFER (US-PPA-07) → field-mapping for whichever message type the trigger
 produces (pain.001/pain.013/pacs.008/pacs.002 — US-PPA-08/09/10/11, all four
-Tazama message types Epic 8 covers). US-PPA-04's idempotency claim is
-deliberately **not** called from here — see the US-PPA-04 Todos addendum
-below for why; it belongs immediately around the still-unbuilt TMS send
-instead. Each non-error outcome resolves the write-ahead entry; only a
-genuine surviving trigger (non-domestic) is left `pending` and throws past
-the mapping step, since there is still nothing to locally validate/send it
-with (US-PPA-12/13) — the sweep's own bounded retry-then-DLQ budget is what
+Tazama message types Epic 8 covers) → local validation against the pinned
+Tazama schema, plus the pacs.008 field-completeness check (US-PPA-12). One
+handler per `{eventType, msgType}` pair (`resolveTranslationHandler`), each
+returning whether the pipeline should continue past it. US-PPA-04's
+idempotency claim is deliberately **not** called from here — see the
+US-PPA-04 Todos addendum below for why; it belongs immediately around the
+still-unbuilt TMS send instead. Each non-error outcome resolves the
+write-ahead entry; a local-validation failure is a genuine, immediate
+dead-letter (`markWriteAheadFailed`, `LOCAL_VALIDATION_FAILED`) — it will
+fail identically on every retry, so there's nothing to gain by leaving it
+`pending`. Only a genuine surviving trigger that _passes_ validation is left
+`pending` and throws past that step, since there is still nothing to send it
+with (US-PPA-13) — the sweep's own bounded retry-then-DLQ budget is what
 decides that entry's fate, not this stage.
 
 Called from `router.ts` **fire-and-forget, after** the 200 ack — a deliberate
@@ -466,6 +483,17 @@ This story is what first surfaced the US-PPA-04 claim-ordering issue (see that s
 - [x] Write tests (Jest) — `translation.service.test.ts`: full mapping against FSD §7's worked pacs.002 example, `COMMITTED`/`ABORTED`/`RESERVED` translation (`it.each`), an unrecognised-`transferState` case (omitted, not guessed), the error-callback path, and the empty-identifiers case when no `pacs008SentIds` is cached
 - [x] Wired into `pipeline.service.ts`'s TRANSFER-callback branch, narrowing the Epic 7 wall the same way US-PPA-08/09/10 did
 - [ ] 🚩 OUT OF SCOPE for this pass: the "never synthesize a pacs.002" prohibition (R-04, cross-cutting) and folding this story together with US-PPA-16 (R-34, a scoping decision for the story doc, not this codebase)
+
+### US-PPA-12 — Validate Assembled Message Against Pinned Local Schema Before Send
+
+- [x] Pinned the four real ajv schemas verbatim (byte-for-byte, not retyped) from `tms-service`, commit `a55683bb48908b59de3a96d64b5f30e428f837e7` (latest commit touching `src/schemas` on `main` at pinning time) — `src/schemas/tms/{pain.001,pain.013,pacs.008,pacs.002}.json`
+- [x] Implemented the validation step (`validation.service.ts`) — one `Ajv` instance, four validators compiled once at module load, `removeAdditional: 'all'` (per the AC) and `strict: false` (the vendored schemas trip ajv v8's `strictRequired` check on their own `"not": {"required":["TenantId"]}` root clause — not a defect in the schemas, `tms-service`'s own ajv must tolerate the same shape to run them at all)
+- [x] The AC's "no fields stripped" requirement is actually checked, not assumed — each validator runs against a clone and diffs it against the original; a real strip logs its own warning, independent of whether validation otherwise passed
+- [x] Implemented the pacs.008 field-completeness regression check (R-35) — `checkPacs008Completeness`: `PmtId.EndToEndId`/`Dbtr.Nm`/`Cdtr.Nm`/`DbtrAcct.Nm`/`CdtrAcct.Nm` all non-empty (schema validation only confirms the properties exist, not that they hold a real value — this codebase's own empty-string-degraded-default would otherwise sail through unnoticed)
+- [x] Wired the failure path into `pipeline.service.ts` — a validation or completeness failure is a genuine, immediate dead-letter (`markWriteAheadFailed`, `LOCAL_VALIDATION_FAILED`), not a retry candidate: the same pinned-schema failure would repeat identically on every sweep retry. Reused the write-ahead store's existing DLQ path (`write-ahead.service.ts` already _is_ the write-ahead/DLQ store) rather than building a new one. "Raises an alert" (AC) is a dedicated Prometheus counter, `ppa_local_validation_failed_total`, labeled by message type — same shape as US-PPA-07's domestic-discard counter
+- [x] Write tests (Jest) — `validation.service.test.ts`: each of the four message types against a hand-verified fully-schema-complete fixture (happy path, confirmed against the real compiled validators before being written as a test), the pacs.008 field-completeness check against both a complete and a degraded (no `ilpPacket`) output; `pipeline.service.test.ts`: the schema-failure dead-letter path for pain.001/pain.013/pacs.008, and a dedicated completeness-only-failure case (schema-valid, but `EndToEndId`/`Cdtr.Nm`/`CdtrAcct.Nm` empty)
+- [ ] 🚩 REAL, EXPECTED CONSEQUENCE: this codebase's own pain.001/pain.013/pacs.008 mapping is not schema-complete yet (already flagged under US-PPA-08/09/10's own Todos — `PmtMtd`/`ReqdAdvcTp`/`ReqdExctnDt`/`RgltryRptg`/`SplmtryData`/etc. not yet mapped), so today's real traffic dead-letters at this step for those three message types until that mapping gap closes — this is the validator correctly surfacing an existing gap, not a bug introduced here. pacs.002 and pacs.008 (when a real `ilpPacket`/cached quote leg are present) already validate cleanly
+- [ ] 🚩 DEFERRED: no DLQ client beyond the existing write-ahead-store `failed` status exists (nothing separately pages/alerts beyond the new Prometheus counter) — reusing the existing store was a deliberate choice (see above), not an oversight, but a dedicated alerting integration is still out of scope for this pass
 
 ## Scripts
 

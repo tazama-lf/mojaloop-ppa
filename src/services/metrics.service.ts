@@ -30,3 +30,21 @@ export const domesticTransferDiscardedCounter = new Counter({
 export const recordDomesticTransferDiscarded = (): void => {
   domesticTransferDiscardedCounter.inc();
 };
+
+/**
+ * US-PPA-12 AC: a local schema-validation or field-completeness failure
+ * "raises an alert" - this counter is that signal (same shape as
+ * `domesticTransferDiscardedCounter` above), labeled by message type so a
+ * spike in one message type's mapping is distinguishable from a broad
+ * schema-pin drift affecting all four.
+ */
+export const localValidationFailedCounter = new Counter({
+  name: 'ppa_local_validation_failed_total',
+  help: 'Count of assembled messages that failed local schema validation or the pacs.008 field-completeness check (US-PPA-12) - dead-lettered, never sent to TMS',
+  labelNames: ['messageType'],
+  registers: [registry],
+});
+
+export const recordLocalValidationFailed = (messageType: string): void => {
+  localValidationFailedCounter.inc({ messageType });
+};
