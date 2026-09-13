@@ -2,11 +2,12 @@ import type { FastifyInstance } from 'fastify';
 import { destroyCacheClient, initializeCacheClient } from './clients/cache.js';
 import initializeFastifyClient, { destroyFastifyClient } from './clients/fastify.js';
 import { destroyMetricsServer, initializeMetricsServer } from './clients/metrics-server.js';
+import { destroyOperatorServer, initializeOperatorServer } from './clients/operator.js';
 import { destroyPostgresClient, initializePostgresClient } from './clients/postgres.js';
 import { configuration } from './config.js';
 import { loggerService } from './logger.js';
 import { processEnvelope } from './services/pipeline.service.js';
-import { sweepPendingEntries } from './services/write-ahead.service.js';
+import { startDlqPurgeScheduler, stopDlqPurgeScheduler, sweepPendingEntries } from './services/write-ahead.service.js';
 
 const EXIT_CODE_OK = 0;
 const EXIT_CODE_ERROR = 1;
@@ -16,7 +17,8 @@ let fastify: FastifyInstance;
 export const runServer = async (): Promise<void> => {
   await Promise.all([initializePostgresClient(), initializeCacheClient()]);
   await sweepPendingEntries(processEnvelope);
-  await initializeMetricsServer();
+  startDlqPurgeScheduler();
+  await Promise.all([initializeMetricsServer(), initializeOperatorServer()]);
   fastify = await initializeFastifyClient();
   await fastify.listen({ port: configuration.port, host: configuration.host });
   loggerService.log(`Fastify listening on ${configuration.host}:${configuration.port}`, 'runServer');
@@ -25,7 +27,8 @@ export const runServer = async (): Promise<void> => {
 const shutdown = async (signal: string): Promise<void> => {
   loggerService.log(`Received ${signal}, shutting down`, 'shutdown');
   try {
-    await Promise.all([destroyFastifyClient(), destroyMetricsServer()]);
+    stopDlqPurgeScheduler();
+    await Promise.all([destroyFastifyClient(), destroyMetricsServer(), destroyOperatorServer()]);
     await Promise.all([destroyPostgresClient(), destroyCacheClient()]);
   } catch (err) {
     loggerService.error('Error during shutdown', err, 'shutdown');

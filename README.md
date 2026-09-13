@@ -31,8 +31,14 @@ decided-to-process flag. US-PPA-13's dispatch includes the retry/backoff/
 jitter policy, the PPA→TMS circuit breaker (wired into the same 503 gate
 US-PPA-02 uses for ValKey/write-ahead-store outages), the pacs.008 post-send
 identifier write-back US-PPA-11 depends on, and the pacs.002-is-terminal
-ValKey state clear (FSD §6.4.4). See [Todos](#todos) for the exact per-story
-breakdown, including what's intentionally deferred and why.
+ValKey state clear (FSD §6.4.4). US-PPA-15 (Epic 10) is also done: a generic
+DLQ-write alert, `isoMessageType` on every dead-lettered row, and a real
+operator-triggered replay path — its own mTLS listener (`clients/operator.ts`,
+`POST /dlq/:id/replay`), its own `replay-of` audit trail, and a 90-day
+retention purge. Building it surfaced and fixed a real pre-existing bug in
+the startup sweep too (see that story's own addendum below for what it was).
+See [Todos](#todos) for the exact per-story breakdown, including what's
+intentionally deferred and why.
 
 **The "Auth-lib → Auth-service → Keycloak" bearer-token chain (FSD §6.6) is
 now real, not deferred:** `auth.service.ts` logs in against a real, locally
@@ -68,10 +74,12 @@ src/
 │   ├── postgres.ts          # Write-ahead/DLQ store connection (pg.Pool)
 │   ├── cache.ts             # ValKey: reachability probe, correlation merge, quote-id-map, state clear
 │   ├── tms.ts                # US-PPA-13: one PPA->TMS POST attempt (mTLS via undici Agent), real network - istanbul-ignored, injectable for tests
-│   └── metrics-server.ts    # Prometheus scrape endpoint - separate listener, no mTLS
+│   ├── metrics-server.ts    # Prometheus scrape endpoint - separate listener, no mTLS
+│   └── operator.ts          # US-PPA-15: operator-replay listener - separate mTLS listener, own operator CA, POST /dlq/:id/replay
 ├── services/
 │   ├── health.service.ts          # Liveness/readiness logic
-│   ├── write-ahead.service.ts     # Persist, resolve, dead-letter, startup sweep
+│   ├── write-ahead.service.ts     # Persist, resolve, dead-letter, startup sweep, US-PPA-15's replay + DLQ purge scheduler
+│   ├── audit-log.service.ts       # US-PPA-15's replay-of audit trail
 │   ├── classification.service.ts  # Trigger + cacheable-content classification, anchor extraction (US-PPA-05)
 │   ├── correlation.service.ts     # Anchor resolution (incl. quote-id-map lookup) + cache-merge orchestration (US-PPA-05/06)
 │   ├── idempotency.service.ts     # US-PPA-04's atomic check-and-set, claimed/released around the real send (US-PPA-13)
@@ -552,6 +560,37 @@ This story is what first surfaced the US-PPA-04 claim-ordering issue (see that s
 - [x] VERIFIED LIVE (real Keycloak realm/client/user, real credentials): login succeeds (`200`, real signed RS256 JWT), and all four `/v1/evaluate/iso20022/*` routes pass real tenant extraction + a real per-route Keycloak client-role check (`POST_V1_EVALUATE_ISO20022_{PAIN_001_001_11,PAIN_013_001_09,PACS_008_001_10,PACS_002_001_12}` - one role per route, checked after tenant extraction, confirmed from `tms-service`'s own `authHandler.ts`; not documented anywhere in the FSD or either service's own README - discovered by reading `router.ts`'s `routePrivilege` map). Past that point `tms-service` fails with a genuine Postgres `relation "pacs008" does not exist` - Tazama's own schema isn't provisioned by the local test deployment, a separate, out-of-scope gap (see `deploy/README.md`'s "Verified live" section), not a PPA defect
 - [ ] 🚩 TO CONFIRM before this is genuinely production-ready: the real FSD Open Item #1/R-31 retry/breaker numbers (the Keycloak-side setup itself is now done and verified, see above)
 - [ ] 🚩 KNOWN GAP, not this story's to fix: `tms-service` itself has no TLS of its own (confirmed from its source) - real mTLS enforcement happens at a gateway/mesh layer in actual deployments. PPA's own mTLS client code is real and complete regardless; only the local test deployment runs plain HTTP to TMS. See `deploy/docker-compose.yaml`'s top-of-file note
+- [x] VERIFIED LIVE, at the code level (not just curl): ran PPA's actual built `getBearerToken()`/`postToTms()` - zero injected fakes - against the live local stack. Got a real token, sent a real pacs.002, got back the exact same classified `server-error` (500, `relation "pacs008" does not exist`) as the curl tests - confirms the production code path behaves identically to what curl already proved, not just the wire protocol in isolation
+
+### US-PPA-15 — Dead-Letter Queue: Write, Alert, and Support Replay
+
+Epic 10. The DLQ already exists in substance - `write_ahead` _is_ the DLQ (FSD §4.7, "one store, two write paths"), and `markWriteAheadFailed` already dead-letters with a reason on every failure path built so far. What's actually new here: a generic write-time alert (today only two specific paths have their own counter), `isoMessageType` on the row, operator-triggered replay with its own audit trail, and 90-day retention.
+
+Two design decisions confirmed before starting:
+
+- Replay is a **new, separate HTTP listener** with its own mTLS operator CA - not a route on the MLA-only ingress listener (which is allow-listed to exactly MLA's certificate, US-PPA-01) and not bearer-token auth. Mirrors the precedent already in this codebase (`metrics-server.ts` runs its own listener because Prometheus is a different caller than MLA) - keeps MLA's allow-list untouched and gives operators a real, auditable per-cert identity rather than a shared secret.
+- Replay re-injects through the **same `processEnvelope`** the startup sweep and live ingress already share - no separate reprocessing path to keep in sync.
+
+- [x] Added `iso_message_type` (nullable) to `write_ahead`'s schema, recorded by `markWriteAheadFailed` whenever the caller knows it - every real dead-letter call site now passes it (`pipeline.service.ts`'s `ANCHOR_UNRESOLVED`/`LOCAL_VALIDATION_FAILED`, `dispatch.service.ts`'s `TMS_CLIENT_ERROR`/`TMS_DELIVERY_FAILED`, the sweep's `SWEEP_EXHAUSTED` - all derived via `classifyTrigger`, which only needs `{eventType, msgType}`, both always present even when the anchor itself never resolved)
+- [x] Added `ppa_dlq_write_total` (labeled by error `code`), incremented from inside `markWriteAheadFailed` itself and from `writeAheadValidationFailure`'s own insert path - the two choke points every dead-letter write already funnels through, so this is two call sites total, not N
+- [x] New separate mTLS listener (`clients/operator.ts`, mirrors `metrics-server.ts`'s pattern) exposing `POST /dlq/:id/replay`, gated by a dedicated `OPERATOR_MTLS_*` operator CA - own port (`OPERATOR_PORT`, default 3010), own dev cert set generated the same way as the ingress one (`certs/ppa-operator-server.*`, `certs/operator-client.*`, `certs/operator-client-ca.crt`); `npm run curl:operator:replay` to smoke-test it manually
+- [x] `replayWriteAhead` (`write-ahead.service.ts`): looks up the entry, refuses (`notFailed`/`notFound`) unless it's a genuine `failed` DLQ entry, re-injects through the same `processEnvelope` the sweep and live ingress already share, writes its own `replay-of` audit entry either way
+- [x] `replay-of` audit trail - went with the small dedicated `audit_log` table as planned (`schemas/audit-log.ts`, `audit-log.service.ts`) - `target_id` is the `write_ahead.id` being replayed, `outcome` is `resumed`/`failed`, `detail` carries the failure message when there is one. Deliberately not the full FSD §10.4 shape (isoMessageType, retry count, degraded flag, DLQ reference) - that's a separate, cross-cutting concern this table doesn't attempt
+- [x] 90-day retention/purge - went with the in-process interval timer as planned (`startDlqPurgeScheduler`/`stopDlqPurgeScheduler`, wired into `index.ts`'s boot/shutdown), configurable via `DLQ_RETENTION_DAYS`/`DLQ_PURGE_INTERVAL_MS`. `purgeExpiredDlqEntries` itself only ever removes `failed` rows past the retention window - `pending`/`completed` entries are never purged regardless of age
+- [x] Write tests (Jest) covering: `isoMessageType` recorded on every real dead-letter path, the DLQ-write counter incrementing, `getWriteAheadEntry`, every `replayWriteAhead` outcome (`resumed`/`failed`/`notFound`/`notFailed`) including the audit-log rows each one writes, `purgeExpiredDlqEntries`'s retention boundary (older purged, newer and non-`failed` untouched regardless of age), and the operator route end-to-end via `inject()` (`write-ahead.service.test.ts`, `audit-log.service.test.ts`, `operator.test.ts`, `metrics.service.test.ts`)
+- [ ] 🚩 OUT OF SCOPE for this pass, per the story's own Assumptions: the actual alerting destination (Slack/PagerDuty/email - R-37, tracked as infrastructure setup, not this story) and distinguishing US-PPA-16's "parked" entries from genuine failures in operator tooling (that distinction is US-PPA-16's own story)
+
+#### Addendum — A Real Bug Found Building Replay: `sweepOne`/`replayWriteAhead` Were Inferring Success from "Didn't Throw"
+
+Both the startup sweep (`sweepOne`, US-PPA-02 addendum) and this story's new `replayWriteAhead` originally called `reprocess(envelope)` and treated "no exception" as "succeeded" - resolving the entry unconditionally in that branch. That was correct back when anything surviving past classification ended in a genuine `throw new Error('Epic 7 translation pipeline is not implemented yet')`. It quietly stopped being correct once US-PPA-08 through US-PPA-13 landed: every real dead-letter path in `processEnvelope` (`ANCHOR_UNRESOLVED`, `LOCAL_VALIDATION_FAILED`, `TMS_CLIENT_ERROR`/`TMS_DELIVERY_FAILED`) now dead-letters the entry _itself_ and returns normally - it doesn't throw. Nothing caught this because the sweep's own tests only ever used trivial reprocess doubles (`async () => {}` for success, a bare `throw` for failure), never the real `processEnvelope`.
+
+Caught it building this story: replaying a genuinely unresolvable entry came back `resumed`, because `replayWriteAhead` saw `processEnvelope` return without throwing and blindly called `resolveWriteAhead` - overwriting the `failed` status `processEnvelope` had just written with `completed`.
+
+**Fix (in both places, confirmed before implementing given it touches already-shipped, tested US-PPA-02 behaviour):** read the outcome from the entry's own resulting `write_ahead` status after calling `reprocess`, not from whether it threw. `processEnvelope` is already the single source of truth for what actually happened to an entry; a caller re-inferring that from throw/no-throw was always going to drift out of sync with it as more real terminal paths were added. A clean return that leaves the entry `failed` (self-dead-lettered, e.g. `ANCHOR_UNRESOLVED`) is now trusted as-is and doesn't touch the sweep's attempt budget; a clean return that leaves it `pending` (e.g. the PPA→TMS circuit breaker was open) counts toward the budget exactly like a thrown exception always did.
+
+- [x] Fixed `sweepOne` and `replayWriteAhead` to both read the entry's resulting status rather than inferring from throw/no-throw
+- [x] Updated the sweep's existing "resumes and resolves" test - its trivial reprocess double now resolves the entry itself, matching what real `processEnvelope` does on every real success path
+- [x] Added tests for the two new distinctions this fix makes possible: a clean-return-but-already-self-dead-lettered outcome (trusted as-is, doesn't touch attempts) and a clean-return-but-still-pending outcome (counts toward the retry budget, same as a thrown exception)
 - [x] VERIFIED LIVE, at the code level (not just curl): ran PPA's actual built `getBearerToken()`/`postToTms()` - zero injected fakes - against the live local stack. Got a real token, sent a real pacs.002, got back the exact same classified `server-error` (500, `relation "pacs008" does not exist`) as the curl tests - confirms the production code path behaves identically to what curl already proved, not just the wire protocol in isolation
 
 ## Scripts

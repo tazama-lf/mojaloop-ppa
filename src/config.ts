@@ -23,6 +23,9 @@ const DEFAULT_TMS_RETRY_BASE_DELAY_MS = 1000;
 const DEFAULT_TMS_BREAKER_FAILURE_THRESHOLD = 5;
 const DEFAULT_TMS_BREAKER_RESET_INTERVAL_MS = 30000;
 const DEFAULT_TMS_AUTH_FALLBACK_TTL_MS = 300000; // 5 minutes - defensive only, see TmsConfig's doc comment
+const DEFAULT_OPERATOR_PORT = 3010;
+const DEFAULT_DLQ_RETENTION_DAYS = 90; // US-PPA-15 AC
+const DEFAULT_DLQ_PURGE_INTERVAL_MS = 86400000; // 24h - purge check cadence, not the retention window itself
 
 const readString = (name: string, fallback?: string): string => {
   const value = process.env[name];
@@ -115,6 +118,19 @@ export const configuration: Configuration = {
       password: readString('TMS_AUTH_PASSWORD', ''),
       fallbackTtlMs: readNumber('TMS_AUTH_FALLBACK_TTL_MS', DEFAULT_TMS_AUTH_FALLBACK_TTL_MS),
     },
+  },
+  operator: {
+    host: readString('OPERATOR_HOST', '0.0.0.0'),
+    port: readNumber('OPERATOR_PORT', DEFAULT_OPERATOR_PORT),
+    mtls: {
+      certPath: readString('OPERATOR_MTLS_CERT_PATH', 'certs/ppa-operator-server.crt'),
+      keyPath: readString('OPERATOR_MTLS_KEY_PATH', 'certs/ppa-operator-server.key'),
+      caPath: readString('OPERATOR_MTLS_CA_PATH', 'certs/operator-client-ca.crt'),
+    },
+  },
+  dlq: {
+    retentionDays: readNumber('DLQ_RETENTION_DAYS', DEFAULT_DLQ_RETENTION_DAYS),
+    purgeIntervalMs: readNumber('DLQ_PURGE_INTERVAL_MS', DEFAULT_DLQ_PURGE_INTERVAL_MS),
   },
   docsInsecureHttp: readBoolean('DOCS_INSECURE_HTTP', false),
 };

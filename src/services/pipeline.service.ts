@@ -51,10 +51,11 @@ const NO_MISSING_FIELDS = 0;
 export async function processEnvelope(envelope: EventEnvelope): Promise<void> {
   const outcome = await correlateEvent(envelope);
   if (!outcome.merged) {
-    await markWriteAheadFailed(envelope.id, {
-      code: 'ANCHOR_UNRESOLVED',
-      description: `Could not resolve a correlation anchor for ${envelope.eventType}/${envelope.msgType}`,
-    });
+    await markWriteAheadFailed(
+      envelope.id,
+      { code: 'ANCHOR_UNRESOLVED', description: `Could not resolve a correlation anchor for ${envelope.eventType}/${envelope.msgType}` },
+      classifyTrigger(envelope)?.isoMessageType,
+    );
     return;
   }
 
@@ -157,6 +158,6 @@ async function handlePacs002(envelope: EventEnvelope, state: TransactionState): 
 /** US-PPA-12: a local-validation or field-completeness failure is a genuine, immediate dead-letter - see this file's doc comment for why. */
 async function deadLetterOnValidationFailure(envelope: EventEnvelope, messageType: IsoMessageType, errors: string): Promise<void> {
   recordLocalValidationFailed(messageType);
-  await markWriteAheadFailed(envelope.id, { code: 'LOCAL_VALIDATION_FAILED', description: errors });
+  await markWriteAheadFailed(envelope.id, { code: 'LOCAL_VALIDATION_FAILED', description: errors }, messageType);
   loggerService.warn(`${messageType} for ${envelope.id} failed local validation - dead-lettered, not sent: ${errors}`, 'processEnvelope');
 }

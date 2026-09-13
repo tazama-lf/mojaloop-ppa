@@ -61,3 +61,22 @@ export const tmsCircuitBreakerStateGauge = new Gauge({
   help: 'PPA->TMS circuit breaker state: 0=closed, 1=half-open, 2=open (US-PPA-13)',
   registers: [registry],
 });
+
+/**
+ * US-PPA-15 AC: "every DLQ write immediately raises an operations alert."
+ * One generic counter, incremented from `markWriteAheadFailed` itself - the
+ * single choke point every dead-letter path (ANCHOR_UNRESOLVED, local
+ * validation, TMS delivery, sweep exhaustion) already funnels through -
+ * rather than one bespoke counter per call site. Labeled by error `code` so
+ * a spike in one failure reason is distinguishable from a broad outage.
+ */
+export const dlqWriteCounter = new Counter({
+  name: 'ppa_dlq_write_total',
+  help: 'Count of entries written to the DLQ (write_ahead, status=failed), labeled by error code (US-PPA-15)',
+  labelNames: ['code'],
+  registers: [registry],
+});
+
+export const recordDlqWrite = (code: string): void => {
+  dlqWriteCounter.inc({ code });
+};

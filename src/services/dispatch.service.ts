@@ -125,5 +125,5 @@ export async function dispatchToTms(
 
   await releaseTriggerClaim(envelope.id, isoMessageType);
   const code = outcome.kind === 'client-error' ? 'TMS_CLIENT_ERROR' : 'TMS_DELIVERY_FAILED';
-  await markWriteAheadFailed(envelope.id, { code, description: outcome.description });
+  await markWriteAheadFailed(envelope.id, { code, description: outcome.description }, isoMessageType);
 }

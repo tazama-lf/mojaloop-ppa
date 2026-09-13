@@ -19,6 +19,7 @@
     "test:watch": "node --experimental-vm-modules node_modules/jest/bin/jest.js --config=jest.config.ts --watch",
     "curl:mtls": "curl --cert certs/client.crt --key certs/client.key --cacert certs/ca.crt https://localhost:3000/health/live -v",
     "curl:mtls:reject": "curl --cacert certs/ca.crt https://localhost:3000/health/live -v",
+    "curl:operator:replay": "curl --cert certs/operator-client.crt --key certs/operator-client.key --cacert certs/operator-client-ca.crt -X POST https://localhost:3010/dlq/REPLACE_WITH_ID/replay -v",
     "postman:generate": "npm run build && node postman/generate-collection.mjs"
   },
   "lint-staged": {

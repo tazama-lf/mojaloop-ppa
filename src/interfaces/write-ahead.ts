@@ -1,3 +1,4 @@
+import type { IsoMessageType } from './classification.js';
 import type { EventEnvelope } from './event-envelope.js';
 
 /**
@@ -21,6 +22,8 @@ export interface WriteAheadEntry {
   error?: { code: string; description: string };
   /** Auto-resume attempts by the startup sweep (US-PPA-02 addendum) - distinct from TMS delivery retries (US-PPA-13), which are a later epic's concern. */
   attempts: number;
+  /** US-PPA-15 AC: "the isoMessageType where applicable" - absent when the trigger was never determined (e.g. `ANCHOR_UNRESOLVED`). */
+  isoMessageType?: IsoMessageType;
   createdAt: string;
   updatedAt: string;
 }
@@ -32,9 +35,18 @@ export interface WriteAheadStore {
   write: (envelope: EventEnvelope) => Promise<void>;
   /** Clears/marks-complete on reaching pipeline step 9 successfully. */
   resolve: (id: string) => Promise<void>;
-  /** Marks failed and leaves the entry as a DLQ entry on dead-letter. */
-  markFailed: (id: string, error: { code: string; description: string }) => Promise<void>;
+  /** Marks failed and leaves the entry as a DLQ entry on dead-letter. `isoMessageType` is recorded when the caller knows it (US-PPA-15 AC). */
+  markFailed: (id: string, error: { code: string; description: string }, isoMessageType?: IsoMessageType) => Promise<void>;
 }
+
+/**
+ * Operator-triggered replay (US-PPA-15) - distinct outcomes for the route
+ * handler to map to distinct HTTP statuses: `notFound` (no such entry) and
+ * `notFailed` (exists, but isn't a DLQ entry - replaying a `pending` entry
+ * would race the startup sweep, replaying a `completed` one makes no sense)
+ * are both refusals, not failures of the replay attempt itself.
+ */
+export type ReplayOutcome = 'resumed' | 'failed' | 'notFound' | 'notFailed';
 
 /**
  * Startup sweep result (US-PPA-02 addendum): a crash-orphaned `pending`

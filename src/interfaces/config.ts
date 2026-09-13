@@ -118,6 +118,28 @@ export interface TmsConfig {
   };
 }
 
+/**
+ * The operator-replay listener (US-PPA-15) - a separate mTLS-gated Fastify
+ * instance from the MLA-only ingress one (`clients/fastify.ts`), mirroring
+ * the precedent already set for `metrics-server.ts` (a different caller
+ * gets its own listener, not a route mixed onto an existing one). MLA's
+ * ingress allow-list (`MtlsConfig` above) stays an allow-list of exactly
+ * one certificate; operators get their own CA here rather than being added
+ * to it or to TMS's own outbound identity (`TmsMtlsConfig`) - three
+ * distinct trust domains, three distinct configs.
+ */
+export interface OperatorConfig {
+  host: string;
+  port: number;
+  mtls: MtlsConfig;
+}
+
+/** DLQ retention/purge (US-PPA-15 AC: "90-day retention... purged or archived"). No external job scheduler exists in this codebase - a simple in-process interval timer, not an assumed cron; flagged as an operational choice, not just a code one. */
+export interface DlqConfig {
+  retentionDays: number;
+  purgeIntervalMs: number;
+}
+
 export interface Configuration {
   functionName: string;
   nodeEnv: string;
@@ -130,6 +152,8 @@ export interface Configuration {
   cache: CacheConfig;
   metrics: MetricsConfig;
   tms: TmsConfig;
+  operator: OperatorConfig;
+  dlq: DlqConfig;
   /**
    * Dev-only escape hatch: serves plain HTTP instead of mTLS, so tools like a
    * browser (Swagger UI) that can't easily present a client cert can reach
