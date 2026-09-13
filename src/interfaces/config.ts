@@ -60,6 +60,64 @@ export interface MetricsConfig {
   port: number;
 }
 
+/**
+ * PPA's *outbound* mTLS identity when calling TMS (US-PPA-13, FSD §6.6) -
+ * same three-field shape as `MtlsConfig` above, but a separate type: that
+ * one documents PPA's *server* identity presented to MLA; this one is the
+ * *client* identity PPA presents to TMS. Different trust domain, different
+ * cert files, kept as a distinct type so the doc comments stay accurate to
+ * which direction each config describes.
+ */
+export interface TmsMtlsConfig {
+  /** PPA's own client certificate (PEM), presented to TMS. */
+  certPath: string;
+  /** PPA's client private key (PEM). */
+  keyPath: string;
+  /** CA TMS's server certificate must chain to. */
+  caPath: string;
+}
+
+/**
+ * PPA -> TMS dispatch (US-PPA-13, FSD §6.6/§6.7/§9.5). Retry/breaker
+ * numbers are explicitly unconfirmed (FSD Open Item #1, R-31) - defaulted
+ * to the only concretely-stated numeric precedent elsewhere in the same FSD
+ * (the analogous MLA->PPA retry: 3 attempts, 1s/2s/4s backoff+jitter),
+ * fully overridable via env, and flagged as a placeholder pending real
+ * confirmation - not treated as final.
+ *
+ * `auth` is the real Auth-lib -> Auth-service -> Keycloak chain (FSD §6.6):
+ * PPA logs in against auth-service's `POST /v1/auth/login` with a service
+ * account username/password, and auth-service itself does the actual
+ * credential exchange with Keycloak - PPA never talks to Keycloak directly.
+ * See `auth.service.ts`'s doc comment for the token caching/refresh
+ * behaviour built on top of this.
+ */
+export interface TmsConfig {
+  baseUrl: string;
+  mtls: TmsMtlsConfig;
+  /** Per-attempt request timeout - not FSD-stated, a sane operational default (flagged, same as retry/breaker numbers). */
+  timeoutMs: number;
+  retry: {
+    maxAttempts: number;
+    /** Base delay for exponential backoff (attempt 1 -> baseDelayMs, attempt 2 -> 2x, attempt 3 -> 4x), before jitter. */
+    baseDelayMs: number;
+  };
+  circuitBreaker: {
+    /** Consecutive 5xx/timeout failures (across messages, not per-message) before the breaker trips (AC). */
+    failureThreshold: number;
+    /** How long the breaker stays open before allowing a single half-open probe attempt through. */
+    resetIntervalMs: number;
+  };
+  auth: {
+    /** auth-service's login endpoint, e.g. `http://auth-service:3020/v1/auth/login`. */
+    loginUrl: string;
+    username: string;
+    password: string;
+    /** Only used if the issued token's own `exp` claim can't be decoded - a defensive fallback, not the normal path. */
+    fallbackTtlMs: number;
+  };
+}
+
 export interface Configuration {
   functionName: string;
   nodeEnv: string;
@@ -71,6 +129,7 @@ export interface Configuration {
   postgres: PostgresConfig;
   cache: CacheConfig;
   metrics: MetricsConfig;
+  tms: TmsConfig;
   /**
    * Dev-only escape hatch: serves plain HTTP instead of mTLS, so tools like a
    * browser (Swagger UI) that can't easily present a client cert can reach

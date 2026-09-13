@@ -1,7 +1,18 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { isCacheReachable } from './clients/cache.js';
 import type { EventEnvelope } from './interfaces/event-envelope.js';
+import {
+  fxQuoteCallbackExample,
+  fxQuoteRequestExample,
+  fxTransferCallbackExample,
+  fxTransferRequestExample,
+  quoteCallbackExample,
+  quoteRequestExample,
+  transferFulfilExample,
+  transferPrepareExample,
+} from './schemas/ingress-examples.js';
 import { ingressSchema, livenessSchema, readinessSchema } from './schemas/routes.js';
+import { isTmsCircuitOpen } from './services/circuit-breaker.service.js';
 import { checkLiveness, checkReadiness } from './services/health.service.js';
 import { loggerService } from './logger.js';
 import { processEnvelope } from './services/pipeline.service.js';
@@ -27,11 +38,13 @@ const handleReadiness = async (_req: FastifyRequest, reply: FastifyReply): Promi
   reply.code(result.ready ? HTTP_OK : HTTP_SERVICE_UNAVAILABLE).send(result);
 };
 
-// TODO(US-PPA-02 follow-up): step 1 must also gate on the PPA→TMS circuit
-// breaker (US-PPA-13) - that client doesn't exist in this repo yet.
+// US-PPA-13: step 1 also gates on the PPA→TMS circuit breaker - while
+// tripped, PPA back-pressures MLA the same way as a ValKey/write-ahead-store
+// outage (US-PPA-02 AC), rather than acking events it already knows it can't
+// deliver and burning a full retry cycle on each one before dead-lettering.
 const acknowledge = async (req: FastifyRequest<{ Body: EventEnvelope }>, reply: FastifyReply): Promise<void> => {
   const [writeAheadReachable, cacheReachable] = await Promise.all([isWriteAheadStoreReachable(), isCacheReachable()]);
-  if (!writeAheadReachable || !cacheReachable) {
+  if (!writeAheadReachable || !cacheReachable || isTmsCircuitOpen()) {
     reply.code(HTTP_SERVICE_UNAVAILABLE).send();
     return;
   }
@@ -61,10 +74,26 @@ function Routes(fastify: FastifyInstance): void {
   fastify.get('/health/live', { schema: livenessSchema }, handleLiveness);
   fastify.get('/health/ready', { schema: readinessSchema }, handleReadiness);
 
-  fastify.post<{ Body: EventEnvelope }>('/QUOTES', { schema: ingressSchema('QUOTE') }, acknowledge);
-  fastify.post<{ Body: EventEnvelope }>('/FXQUOTES', { schema: ingressSchema('FXQUOTE') }, acknowledge);
-  fastify.post<{ Body: EventEnvelope }>('/TRANSFERS', { schema: ingressSchema('TRANSFER') }, acknowledge);
-  fastify.post<{ Body: EventEnvelope }>('/FXTRANSFERS', { schema: ingressSchema('FXTRANSFER') }, acknowledge);
+  fastify.post<{ Body: EventEnvelope }>(
+    '/QUOTES',
+    { schema: ingressSchema('QUOTE', [quoteRequestExample, quoteCallbackExample]) },
+    acknowledge,
+  );
+  fastify.post<{ Body: EventEnvelope }>(
+    '/FXQUOTES',
+    { schema: ingressSchema('FXQUOTE', [fxQuoteRequestExample, fxQuoteCallbackExample]) },
+    acknowledge,
+  );
+  fastify.post<{ Body: EventEnvelope }>(
+    '/TRANSFERS',
+    { schema: ingressSchema('TRANSFER', [transferPrepareExample, transferFulfilExample]) },
+    acknowledge,
+  );
+  fastify.post<{ Body: EventEnvelope }>(
+    '/FXTRANSFERS',
+    { schema: ingressSchema('FXTRANSFER', [fxTransferRequestExample, fxTransferCallbackExample]) },
+    acknowledge,
+  );
 }
 
 export default Routes;

@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, it } from '@jest/globals';
 import './helpers/ioredis-package-mock.js';
+import './helpers/tms-mock.js';
 import { mockPool } from './helpers/postgres-mock.js';
 import type { EventEnvelope } from '../src/interfaces/event-envelope.js';
 
@@ -127,7 +128,7 @@ describe('pipeline.service', () => {
     expect(await errorOf('quote-cb-1')).toMatchObject({ code: 'LOCAL_VALIDATION_FAILED' });
   });
 
-  it('reaches pacs.002 assembly for a cross-border TRANSFER callback trigger and still throws at the same Epic 7 wall (US-PPA-11)', async () => {
+  it('reaches pacs.002 assembly for a cross-border TRANSFER callback trigger, passes validation, and dispatches to TMS (US-PPA-11/12/13)', async () => {
     const fxTransfer = baseEnvelope({
       id: 'fxtransfer-cb-1',
       eventType: 'FXTRANSFER' as EventEnvelope['eventType'],
@@ -144,8 +145,15 @@ describe('pipeline.service', () => {
     });
     await writeAhead(callback);
 
-    await expect(processEnvelope(callback)).rejects.toThrow('Epic 7 translation pipeline is not implemented yet');
-    expect(await statusOf('transfer-cb-crossborder-1')).toBe('pending');
+    // This pacs.002 happens to satisfy the pinned schema's required fields
+    // even without a cached pacs.008 identifier mapping (OrgnlInstrId/
+    // OrgnlEndToEndId come back empty strings, which still satisfy
+    // "type": "string") - see validation.service.test.ts for the schema
+    // fixture this mirrors. The mocked TMS client (tms-mock.ts) always
+    // succeeds, so this exercises the full dispatch path, including the
+    // pacs.002-is-terminal ValKey clear (FSD §6.4.4).
+    await expect(processEnvelope(callback)).resolves.toBeUndefined();
+    expect(await statusOf('transfer-cb-crossborder-1')).toBe('completed');
   });
 
   it('dead-letters a schema-valid pacs.008 that fails the R-35 field-completeness check (no ilpPacket - EndToEndId/Cdtr.Nm/CdtrAcct.Nm empty)', async () => {

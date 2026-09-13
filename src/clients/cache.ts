@@ -84,12 +84,18 @@ function parsePins(hash: Record<string, string | undefined>): Partial<Record<(ty
   return pins;
 }
 
+interface Pacs008SentIds {
+  instrId: string;
+  endToEndId: string;
+}
+
 const hashToState = (key: string, hash: Record<string, string | undefined>): TransactionState => {
   const quote = parseField(hash.quote);
   const quoteCallback = parseField(hash.quoteCallback);
   const fxQuote = parseField(hash.fxQuote);
   const fxQuoteCallback = parseField(hash.fxQuoteCallback);
   const fxTransfer = parseField(hash.fxTransfer);
+  const pacs008SentIds = parseField(hash.pacs008SentIds) as Pacs008SentIds | undefined;
   const pins = parsePins(hash);
   return {
     key,
@@ -101,6 +107,7 @@ const hashToState = (key: string, hash: Record<string, string | undefined>): Tra
     ...(fxQuote === undefined ? {} : { fxQuote }),
     ...(fxQuoteCallback === undefined ? {} : { fxQuoteCallback }),
     ...(fxTransfer === undefined ? {} : { fxTransfer }),
+    ...(pacs008SentIds === undefined ? {} : { pacs008SentIds }),
     ...pins,
   };
 };
@@ -149,6 +156,17 @@ export async function getIdMap(namespace: IdMapNamespace, id: string): Promise<s
   if (!client) throw new Error('Cache client is not initialized');
   const anchor = await client.get(idMapKey(namespace, id));
   return anchor ?? undefined;
+}
+
+/**
+ * US-PPA-13 AC: clear a leg's accumulated correlation state once its
+ * terminal message (pacs.002 - FSD §6.4.4, "not simply on pacs.008") has
+ * been sent successfully. A plain `DEL`, not a TTL adjustment - the entry is
+ * genuinely done, not just due to expire later.
+ */
+export async function clearState(anchor: string): Promise<void> {
+  if (!client) throw new Error('Cache client is not initialized');
+  await client.del(`${CORRELATION_KEY_PREFIX}${anchor}`);
 }
 
 export async function destroyCacheClient(): Promise<void> {

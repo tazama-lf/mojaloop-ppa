@@ -1,0 +1,354 @@
+{
+  "info": {
+    "name": "CCH Payment Platform Adaptor (PPA)",
+    "description": "PPA ingress (US-PPA-01) plus the local Tazama test stack it dispatches to (US-PPA-13, see deploy/README.md). Ingress request bodies are the FSD §7 corridor capture verbatim - the same fixtures generate the Swagger examples and are what translation.service.test.ts verifies field-by-field.",
+    "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
+  },
+  "variable": [
+    {
+      "key": "ppaBaseUrl",
+      "value": "http://localhost:3000"
+    },
+    {
+      "key": "authServiceBaseUrl",
+      "value": "http://localhost:3020"
+    },
+    {
+      "key": "tmsBaseUrl",
+      "value": "http://localhost:3000"
+    },
+    {
+      "key": "tazamaUsername",
+      "value": ""
+    },
+    {
+      "key": "tazamaPassword",
+      "value": ""
+    },
+    {
+      "key": "tazamaToken",
+      "value": ""
+    }
+  ],
+  "item": [
+    {
+      "name": "PPA - Health",
+      "item": [
+        {
+          "name": "Liveness",
+          "request": {
+            "method": "GET",
+            "url": {
+              "raw": "{{ppaBaseUrl}}/health/live",
+              "host": [
+                "{{ppaBaseUrl}}"
+              ],
+              "path": [
+                "health",
+                "live"
+              ]
+            }
+          }
+        },
+        {
+          "name": "Readiness",
+          "request": {
+            "method": "GET",
+            "url": {
+              "raw": "{{ppaBaseUrl}}/health/ready",
+              "host": [
+                "{{ppaBaseUrl}}"
+              ],
+              "path": [
+                "health",
+                "ready"
+              ]
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "PPA - Ingress (US-PPA-01)",
+      "item": [
+        {
+          "name": "QUOTE - request (POST /quotes)",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"msgType\": \"request\",\n  \"eventType\": \"QUOTE\",\n  \"id\": \"01K7EV9X2K4F8J90ZWMRHDNCZN\",\n  \"correlationId\": \"corr-01K7EV9X2K4F8J90ZWMRHDNCZN\",\n  \"fspiop-source\": \"test-mwk-dfsp\",\n  \"fspiop-destination\": \"test-zmw-dfsp\",\n  \"timestamp\": \"2025-10-13T13:14:06.000Z\",\n  \"body\": {\n    \"quoteId\": \"01K7EV9X2K4F8J90ZWMRHDNCZN\",\n    \"transactionId\": \"01K7EV9TNQ1VKX84N0GSQH6MDD\",\n    \"amountType\": \"SEND\",\n    \"amount\": {\n      \"currency\": \"ZMW\",\n      \"amount\": \"1\"\n    },\n    \"expiration\": \"2025-10-13T13:15:07.827Z\",\n    \"payer\": {\n      \"partyIdInfo\": {\n        \"partyIdType\": \"MSISDN\",\n        \"partyIdentifier\": \"16665551002\",\n        \"fspId\": \"test-mwk-dfsp\"\n      },\n      \"personalInfo\": {\n        \"complexName\": {\n          \"firstName\": \"Firstname-Test\",\n          \"middleName\": \"Middlename-Test\",\n          \"lastName\": \"Lastname-Test\"\n        },\n        \"dateOfBirth\": \"1984-01-01\"\n      },\n      \"name\": \"Display-Test\"\n    },\n    \"payee\": {\n      \"partyIdInfo\": {\n        \"partyIdType\": \"MSISDN\",\n        \"partyIdentifier\": \"16665551001\",\n        \"fspId\": \"test-zmw-dfsp\"\n      }\n    },\n    \"transactionType\": {\n      \"scenario\": \"TRANSFER\",\n      \"initiator\": \"PAYER\",\n      \"initiatorType\": \"CONSUMER\"\n    },\n    \"note\": \"test\"\n  }\n}"
+            },
+            "url": {
+              "raw": "{{ppaBaseUrl}}/QUOTES",
+              "host": [
+                "{{ppaBaseUrl}}"
+              ],
+              "path": [
+                "QUOTES"
+              ]
+            }
+          }
+        },
+        {
+          "name": "QUOTE - callback (PUT /quotes/:id)",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"msgType\": \"callback\",\n  \"eventType\": \"QUOTE\",\n  \"id\": \"01K7EV9X2K4F8J90ZWMRHDNCZN\",\n  \"correlationId\": \"corr-01K7EV9X2K4F8J90ZWMRHDNCZN\",\n  \"fspiop-source\": \"test-zmw-dfsp\",\n  \"fspiop-destination\": \"test-mwk-dfsp\",\n  \"timestamp\": \"2025-10-13T13:14:08.500Z\",\n  \"body\": {\n    \"expiration\": \"2025-10-13T13:15:08.384Z\",\n    \"transferAmount\": {\n      \"currency\": \"ZMW\",\n      \"amount\": \"1\"\n    },\n    \"payeeReceiveAmount\": {\n      \"currency\": \"ZMW\",\n      \"amount\": \"1\"\n    },\n    \"payeeFspFee\": {\n      \"currency\": \"ZMW\",\n      \"amount\": \"0\"\n    },\n    \"ilpPacket\": \"DIIC1gAAAAAAAAPoMjAyNTEwMTMxMzE1MTA1NDYAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA9nLmNvbWVzYS50YXphbWGCAopleUp4ZFc5MFpVbGtJam9pTURGTE4wVldPVmd5U3pSR09FbzVNRnBYVFZKSVJFNURXazRpTENKMGNtRnVjMkZqZEdsdmJrbGtJam9pTURGTE4wVldPVlJPVVRGV1MxZzRORTR3UjFOUlNEWk5SRVFpTENKMGNtRnVjMkZqZEdsdmJsUjVjR1VpT25zaWMyTmxibUZ5YVc4aU9pSlVVa0ZPVTBaRlVpSXNJbWx1YVhScFlYUnZjaUk2SWxCQldVVlNJaXdpYVc1cGRHbGhkRzl5Vkhsd1pTSTZJa05QVGxOVlRVVlNJbjBzSW5CaGVXVmxJanA3SW5CaGNuUjVTV1JKYm1adklqcDdJbkJoY25SNVNXUlVlWEJsSWpvaVRWTkpVMFJPSWl3aWNHRnlkSGxKWkdWdWRHbG1hV1Z5SWpvaU1UWTJOalUxTlRFd01ERWlMQ0ptYzNCSlpDSTZJblJsYzNRdGVtMTNMV1JtYzNBaWZYMHNJbkJoZVdWeUlqcDdJbkJoY25SNVNXUkpibVp2SWpwN0luQmhjblI1U1dSVWVYQmxJam9pVFZOSlUwUk9JaXdpY0dGeWRIbEpaR1Z1ZEdsbWFXVnlJam9pTVRZMk5qVTFOVEV3TURJaUxDSm1jM0JKWkNJNkluUmxjM1F0YlhkckxXUm1jM0FpZlN3aWJtRnRaU0k2SWtScGMzQnNZWGt0VkdWemRDSjlMQ0psZUhCcGNtRjBhVzl1SWpvaU1qQXlOUzB4TUMweE0xUXhNem94TlRvd09DNHpPRFJhSWl3aVlXMXZkVzUwSWpwN0ltRnRiM1Z1ZENJNklqRWlMQ0pqZFhKeVpXNWplU0k2SWxwTlZ5SjlmUQ\",\n    \"condition\": \"Nmpa2EFi8gJOxJo4TLvmiYXrdrD9rIlGDPaPGUO2P1I\",\n    \"extensionList\": {\n      \"extension\": [\n        {\n          \"key\": \"GrpHdr.MsgId\",\n          \"value\": \"01K7EV9XM2F00J5V4PZQTKFE38\"\n        },\n        {\n          \"key\": \"GrpHdr.CreDtTm\",\n          \"value\": \"2025-10-13T13:14:08.386Z\"\n        },\n        {\n          \"key\": \"GrpHdr.SttlmInf.SttlmMtd\",\n          \"value\": \"CLRG\"\n        },\n        {\n          \"key\": \"CdtTrfTxInf.ChrgBr\",\n          \"value\": \"CRED\"\n        }\n      ]\n    }\n  }\n}"
+            },
+            "url": {
+              "raw": "{{ppaBaseUrl}}/QUOTES",
+              "host": [
+                "{{ppaBaseUrl}}"
+              ],
+              "path": [
+                "QUOTES"
+              ]
+            }
+          }
+        },
+        {
+          "name": "FXQUOTE - request (POST /fxQuotes)",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"msgType\": \"request\",\n  \"eventType\": \"FXQUOTE\",\n  \"id\": \"01K7EV9VS1V41WTE9SC7JCGFZN\",\n  \"correlationId\": \"corr-01K7EV9VS1V41WTE9SC7JCGFZN\",\n  \"fspiop-source\": \"test-mwk-dfsp\",\n  \"fspiop-destination\": \"test-fxp\",\n  \"timestamp\": \"2025-10-13T13:14:05.500Z\",\n  \"body\": {\n    \"conversionRequestId\": \"01K7EV9VS1V41WTE9SC7JCGFZN\",\n    \"conversionTerms\": {\n      \"conversionId\": \"01K7EV9VS1V41WTE9SC7JCGFZP\",\n      \"initiatingFsp\": \"test-mwk-dfsp\",\n      \"determiningTransferId\": \"01K7EV9TNQ1VKX84N0GSQH6MDD\",\n      \"counterPartyFsp\": \"test-fxp\",\n      \"amountType\": \"SEND\",\n      \"sourceAmount\": {\n        \"currency\": \"MWK\",\n        \"amount\": \"60\"\n      },\n      \"targetAmount\": {\n        \"currency\": \"ZMW\"\n      },\n      \"expiration\": \"2025-10-13T13:15:06.497Z\"\n    }\n  }\n}"
+            },
+            "url": {
+              "raw": "{{ppaBaseUrl}}/FXQUOTES",
+              "host": [
+                "{{ppaBaseUrl}}"
+              ],
+              "path": [
+                "FXQUOTES"
+              ]
+            }
+          }
+        },
+        {
+          "name": "FXQUOTE - callback (PUT /fxQuotes/:id)",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"msgType\": \"callback\",\n  \"eventType\": \"FXQUOTE\",\n  \"id\": \"01K7EV9VS1V41WTE9SC7JCGFZN\",\n  \"correlationId\": \"corr-01K7EV9VS1V41WTE9SC7JCGFZN\",\n  \"fspiop-source\": \"test-fxp\",\n  \"fspiop-destination\": \"test-mwk-dfsp\",\n  \"timestamp\": \"2025-10-13T13:14:07.200Z\",\n  \"body\": {\n    \"condition\": \"jp435ANRB6qXpvZVPFfyTHwOfK0mq2xvkegWPe0w0d4\",\n    \"conversionTerms\": {\n      \"conversionId\": \"01K7EV9VS1V41WTE9SC7JCGFZP\",\n      \"determiningTransferId\": \"01K7EV9TNQ1VKX84N0GSQH6MDD\",\n      \"initiatingFsp\": \"test-mwk-dfsp\",\n      \"counterPartyFsp\": \"test-fxp\",\n      \"sourceAmount\": {\n        \"currency\": \"MWK\",\n        \"amount\": \"60\"\n      },\n      \"targetAmount\": {\n        \"currency\": \"ZMW\",\n        \"amount\": \"1\"\n      },\n      \"expiration\": \"2025-10-13T13:15:06.497Z\",\n      \"amountType\": \"SEND\",\n      \"extensionList\": {\n        \"extension\": [\n          {\n            \"key\": \"GrpHdr.MsgId\",\n            \"value\": \"01K7EV9WDBJ06TM3HY901Q63P8\"\n          },\n          {\n            \"key\": \"GrpHdr.CreDtTm\",\n            \"value\": \"2025-10-13T13:14:07.147Z\"\n          },\n          {\n            \"key\": \"GrpHdr.SttlmInf.SttlmMtd\",\n            \"value\": \"CLRG\"\n          }\n        ]\n      }\n    }\n  }\n}"
+            },
+            "url": {
+              "raw": "{{ppaBaseUrl}}/FXQUOTES",
+              "host": [
+                "{{ppaBaseUrl}}"
+              ],
+              "path": [
+                "FXQUOTES"
+              ]
+            }
+          }
+        },
+        {
+          "name": "TRANSFER - prepare (POST /transfers)",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"msgType\": \"request\",\n  \"eventType\": \"TRANSFER\",\n  \"id\": \"01K7EV9TNQ1VKX84N0GSQH6MDD\",\n  \"correlationId\": \"corr-01K7EV9TNQ1VKX84N0GSQH6MDD\",\n  \"fspiop-source\": \"test-mwk-dfsp\",\n  \"fspiop-destination\": \"test-zmw-dfsp\",\n  \"timestamp\": \"2025-10-13T13:14:10.500Z\",\n  \"body\": {\n    \"transferId\": \"01K7EV9TNQ1VKX84N0GSQH6MDD\",\n    \"payeeFsp\": \"test-zmw-dfsp\",\n    \"payerFsp\": \"test-mwk-dfsp\",\n    \"amount\": {\n      \"currency\": \"ZMW\",\n      \"amount\": \"1\"\n    },\n    \"ilpPacket\": \"DIIC1gAAAAAAAAPoMjAyNTEwMTMxMzE1MTA1NDYAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA9nLmNvbWVzYS50YXphbWGCAopleUp4ZFc5MFpVbGtJam9pTURGTE4wVldPVmd5U3pSR09FbzVNRnBYVFZKSVJFNURXazRpTENKMGNtRnVjMkZqZEdsdmJrbGtJam9pTURGTE4wVldPVlJPVVRGV1MxZzRORTR3UjFOUlNEWk5SRVFpTENKMGNtRnVjMkZqZEdsdmJsUjVjR1VpT25zaWMyTmxibUZ5YVc4aU9pSlVVa0ZPVTBaRlVpSXNJbWx1YVhScFlYUnZjaUk2SWxCQldVVlNJaXdpYVc1cGRHbGhkRzl5Vkhsd1pTSTZJa05QVGxOVlRVVlNJbjBzSW5CaGVXVmxJanA3SW5CaGNuUjVTV1JKYm1adklqcDdJbkJoY25SNVNXUlVlWEJsSWpvaVRWTkpVMFJPSWl3aWNHRnlkSGxKWkdWdWRHbG1hV1Z5SWpvaU1UWTJOalUxTlRFd01ERWlMQ0ptYzNCSlpDSTZJblJsYzNRdGVtMTNMV1JtYzNBaWZYMHNJbkJoZVdWeUlqcDdJbkJoY25SNVNXUkpibVp2SWpwN0luQmhjblI1U1dSVWVYQmxJam9pVFZOSlUwUk9JaXdpY0dGeWRIbEpaR1Z1ZEdsbWFXVnlJam9pTVRZMk5qVTFOVEV3TURJaUxDSm1jM0JKWkNJNkluUmxjM1F0YlhkckxXUm1jM0FpZlN3aWJtRnRaU0k2SWtScGMzQnNZWGt0VkdWemRDSjlMQ0psZUhCcGNtRjBhVzl1SWpvaU1qQXlOUzB4TUMweE0xUXhNem94TlRvd09DNHpPRFJhSWl3aVlXMXZkVzUwSWpwN0ltRnRiM1Z1ZENJNklqRWlMQ0pqZFhKeVpXNWplU0k2SWxwTlZ5SjlmUQ\",\n    \"condition\": \"Nmpa2EFi8gJOxJo4TLvmiYXrdrD9rIlGDPaPGUO2P1I\",\n    \"expiration\": \"2025-10-13T13:15:10.546Z\",\n    \"extensionList\": {\n      \"extension\": [\n        {\n          \"key\": \"CdtTrfTxInf.Cdtr.Id.PrvtId.Othr.SchmeNm.Prtry\",\n          \"value\": \"MSISDN\"\n        },\n        {\n          \"key\": \"CdtTrfTxInf.Cdtr.Id.PrvtId.Othr.Id\",\n          \"value\": \"16665551001\"\n        },\n        {\n          \"key\": \"CdtTrfTxInf.CdtrAgt.FinInstnId.Othr.Id\",\n          \"value\": \"test-zmw-dfsp\"\n        }\n      ]\n    }\n  }\n}"
+            },
+            "url": {
+              "raw": "{{ppaBaseUrl}}/TRANSFERS",
+              "host": [
+                "{{ppaBaseUrl}}"
+              ],
+              "path": [
+                "TRANSFERS"
+              ]
+            }
+          }
+        },
+        {
+          "name": "TRANSFER - fulfil (PUT /transfers/:id)",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"msgType\": \"callback\",\n  \"eventType\": \"TRANSFER\",\n  \"id\": \"01K7EV9TNQ1VKX84N0GSQH6MDD\",\n  \"correlationId\": \"corr-01K7EV9TNQ1VKX84N0GSQH6MDD\",\n  \"fspiop-source\": \"test-zmw-dfsp\",\n  \"fspiop-destination\": \"test-mwk-dfsp\",\n  \"timestamp\": \"2025-10-13T13:14:11.400Z\",\n  \"body\": {\n    \"fulfilment\": \"o4qka6jlUcYxhOakMAQ6tNe-KoqCBXkWEb9m981F_Sc\",\n    \"completedTimestamp\": \"2025-10-13T13:14:11.252Z\",\n    \"transferState\": \"COMMITTED\",\n    \"extensionList\": {\n      \"extension\": [\n        {\n          \"key\": \"GrpHdr.MsgId\",\n          \"value\": \"01K7EVA0DTXE0B1GCTZ744Y2PD\"\n        },\n        {\n          \"key\": \"GrpHdr.CreDtTm\",\n          \"value\": \"2025-10-13T13:14:11.258Z\"\n        }\n      ]\n    }\n  }\n}"
+            },
+            "url": {
+              "raw": "{{ppaBaseUrl}}/TRANSFERS",
+              "host": [
+                "{{ppaBaseUrl}}"
+              ],
+              "path": [
+                "TRANSFERS"
+              ]
+            }
+          }
+        },
+        {
+          "name": "FXTRANSFER - request (POST /fxTransfers)",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"msgType\": \"request\",\n  \"eventType\": \"FXTRANSFER\",\n  \"id\": \"01K7EV9VS1V41WTE9SC7JCGFZP\",\n  \"correlationId\": \"corr-01K7EV9VS1V41WTE9SC7JCGFZP\",\n  \"fspiop-source\": \"test-mwk-dfsp\",\n  \"fspiop-destination\": \"test-fxp\",\n  \"timestamp\": \"2025-10-13T13:14:09.000Z\",\n  \"body\": {\n    \"determiningTransferId\": \"01K7EV9TNQ1VKX84N0GSQH6MDD\",\n    \"initiatingFsp\": \"test-mwk-dfsp\",\n    \"counterPartyFsp\": \"test-fxp\",\n    \"sourceAmount\": {\n      \"currency\": \"MWK\",\n      \"amount\": \"60\"\n    },\n    \"targetAmount\": {\n      \"currency\": \"ZMW\",\n      \"amount\": \"1\"\n    },\n    \"expiration\": \"2025-10-13T13:15:09.272Z\",\n    \"amountType\": \"SEND\",\n    \"condition\": \"jp435ANRB6qXpvZVPFfyTHwOfK0mq2xvkegWPe0w0d4\",\n    \"commitRequestId\": \"01K7EV9VS1V41WTE9SC7JCGFZP\"\n  }\n}"
+            },
+            "url": {
+              "raw": "{{ppaBaseUrl}}/FXTRANSFERS",
+              "host": [
+                "{{ppaBaseUrl}}"
+              ],
+              "path": [
+                "FXTRANSFERS"
+              ]
+            }
+          }
+        },
+        {
+          "name": "FXTRANSFER - callback (PUT /fxTransfers/:id)",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"msgType\": \"callback\",\n  \"eventType\": \"FXTRANSFER\",\n  \"id\": \"01K7EV9VS1V41WTE9SC7JCGFZP\",\n  \"correlationId\": \"corr-01K7EV9VS1V41WTE9SC7JCGFZP\",\n  \"fspiop-source\": \"test-fxp\",\n  \"fspiop-destination\": \"test-mwk-dfsp\",\n  \"timestamp\": \"2025-10-13T13:14:10.000Z\",\n  \"body\": {\n    \"fulfilment\": \"4nqWiu-ARrNqM3W_GknieZcPMIFVS34SoBTwk7y43E8\",\n    \"completedTimestamp\": \"2025-10-13T13:14:09.957Z\",\n    \"conversionState\": \"RESERVED\",\n    \"extensionList\": {\n      \"extension\": [\n        {\n          \"key\": \"GrpHdr.MsgId\",\n          \"value\": \"01K7EV9Z5AG750EZJT22PZ0ZAA\"\n        },\n        {\n          \"key\": \"GrpHdr.CreDtTm\",\n          \"value\": \"2025-10-13T13:14:09.962Z\"\n        }\n      ]\n    }\n  }\n}"
+            },
+            "url": {
+              "raw": "{{ppaBaseUrl}}/FXTRANSFERS",
+              "host": [
+                "{{ppaBaseUrl}}"
+              ],
+              "path": [
+                "FXTRANSFERS"
+              ]
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "Tazama local test stack (US-PPA-13, see ../deploy)",
+      "item": [
+        {
+          "name": "Login (get a Tazama bearer token)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (pm.response.code === 200) {",
+                  "    pm.collectionVariables.set('tazamaToken', pm.response.text().replace(/^\"|\"$/g, \"\"));",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"username\": \"{{tazamaUsername}}\",\n  \"password\": \"{{tazamaPassword}}\"\n}"
+            },
+            "url": {
+              "raw": "{{authServiceBaseUrl}}/v1/auth/login",
+              "host": [
+                "{{authServiceBaseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "auth",
+                "login"
+              ]
+            }
+          }
+        },
+        {
+          "name": "Evaluate pacs.002.001.12",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "Authorization",
+                "value": "Bearer {{tazamaToken}}"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"TxTp\": \"pacs.002.001.12\",\n  \"FIToFIPmtSts\": {\n    \"GrpHdr\": {\n      \"MsgId\": \"postman-sample\",\n      \"CreDtTm\": \"2026-09-13T10:18:27.287Z\"\n    },\n    \"TxInfAndSts\": {\n      \"OrgnlInstrId\": \"i\",\n      \"OrgnlEndToEndId\": \"e\",\n      \"TxSts\": \"ACSC\",\n      \"ChrgsInf\": [],\n      \"AccptncDtTm\": \"2026-09-13T10:18:27.294Z\",\n      \"InstgAgt\": {\n        \"FinInstnId\": {\n          \"ClrSysMmbId\": {\n            \"MmbId\": \"fsp\"\n          }\n        }\n      },\n      \"InstdAgt\": {\n        \"FinInstnId\": {\n          \"ClrSysMmbId\": {\n            \"MmbId\": \"fsp\"\n          }\n        }\n      }\n    }\n  }\n}"
+            },
+            "url": {
+              "raw": "{{tmsBaseUrl}}/v1/evaluate/iso20022/pacs.002.001.12",
+              "host": [
+                "{{tmsBaseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "evaluate",
+                "iso20022",
+                "pacs.002.001.12"
+              ]
+            }
+          }
+        }
+      ]
+    }
+  ]
+}

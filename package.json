@@ -18,7 +18,8 @@
     "test": "node --experimental-vm-modules node_modules/jest/bin/jest.js --config=jest.config.ts --passWithNoTests",
     "test:watch": "node --experimental-vm-modules node_modules/jest/bin/jest.js --config=jest.config.ts --watch",
     "curl:mtls": "curl --cert certs/client.crt --key certs/client.key --cacert certs/ca.crt https://localhost:3000/health/live -v",
-    "curl:mtls:reject": "curl --cacert certs/ca.crt https://localhost:3000/health/live -v"
+    "curl:mtls:reject": "curl --cacert certs/ca.crt https://localhost:3000/health/live -v",
+    "postman:generate": "npm run build && node postman/generate-collection.mjs"
   },
   "lint-staged": {
     "*.{js,ts}": [
@@ -72,6 +73,7 @@
     "ioredis": "^5.11.1",
     "pg": "^8.23.0",
     "prom-client": "^15.1.3",
-    "ulid": "^3.0.2"
+    "ulid": "^3.0.2",
+    "undici": "^7.29.1"
   }
 }

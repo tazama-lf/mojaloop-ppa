@@ -29,4 +29,5 @@ jest.unstable_mockModule('../../src/clients/cache.js', () => ({
   setIdMap: notImplemented,
   getIdMap: notImplemented,
   getState: notImplemented,
+  clearState: notImplemented,
 }));

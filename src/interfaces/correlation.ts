@@ -33,12 +33,11 @@ export interface TransactionState {
   /** Same as `pain001Pin`, for pacs.008 (US-PPA-10). */
   pacs008Pin?: { msgId: string; creDtTm: string };
   /**
-   * pacs.008's own `PmtId.{InstrId, EndToEndId}`, meant to be written back
-   * into the correlation entry once the pacs.008 send succeeds (US-PPA-10
-   * AC, consumed by US-PPA-11's `resolveOriginalIds`) - FSD §6.4.5. Not yet
-   * written by anything in this codebase: there is no real send yet
-   * (US-PPA-13) to succeed "after". Read-side support only for now; see
-   * `translation.service.ts`'s `resolveOriginalIds` doc comment.
+   * pacs.008's own `PmtId.{InstrId, EndToEndId}`, written back into the
+   * correlation entry once the pacs.008 send actually succeeds (US-PPA-10
+   * AC, consumed by US-PPA-11's `resolveOriginalIds`) - FSD §6.4.5. Written
+   * by `dispatch.service.ts`'s `dispatchToTms` on a successful pacs.008
+   * send (US-PPA-13) - the first and only writer.
    */
   pacs008SentIds?: { instrId: string; endToEndId: string };
   /** Same as `pain001Pin`, for pacs.002 (US-PPA-11). */
@@ -49,7 +48,16 @@ export interface TransactionState {
 
 /** The hash field a given event's cacheable data merges into - one field per event, so concurrent merges to different fields never conflict (FSD §6.4.5). */
 export type MergeableField =
-  'quote' | 'quoteCallback' | 'fxQuote' | 'fxQuoteCallback' | 'fxTransfer' | 'pain001Pin' | 'pain013Pin' | 'pacs008Pin' | 'pacs002Pin';
+  | 'quote'
+  | 'quoteCallback'
+  | 'fxQuote'
+  | 'fxQuoteCallback'
+  | 'fxTransfer'
+  | 'pain001Pin'
+  | 'pain013Pin'
+  | 'pacs008Pin'
+  | 'pacs002Pin'
+  | 'pacs008SentIds';
 
 /** What classification resolves for a given event, ahead of the actual cache merge. */
 export interface CacheableClassification {

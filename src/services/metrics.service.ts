@@ -1,4 +1,4 @@
-import { Counter, Registry } from 'prom-client';
+import { Counter, Gauge, Registry } from 'prom-client';
 
 /**
  * Prometheus metrics (CCH's confirmed monitoring stack - System Deployment
@@ -48,3 +48,16 @@ export const localValidationFailedCounter = new Counter({
 export const recordLocalValidationFailed = (messageType: string): void => {
   localValidationFailedCounter.inc({ messageType });
 };
+
+/**
+ * US-PPA-13 AC: "the breaker's state (open/closed/half-open) is exposed as
+ * a metric" (US-MON-01). A Gauge, not a Counter - state, not a count - with
+ * the three states encoded numerically per Prometheus convention (a label
+ * per state would also work, but a single gauge is simpler to alert on with
+ * a plain threshold). 0 = closed, 1 = half-open, 2 = open.
+ */
+export const tmsCircuitBreakerStateGauge = new Gauge({
+  name: 'ppa_tms_circuit_breaker_state',
+  help: 'PPA->TMS circuit breaker state: 0=closed, 1=half-open, 2=open (US-PPA-13)',
+  registers: [registry],
+});

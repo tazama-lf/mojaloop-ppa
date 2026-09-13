@@ -20,36 +20,40 @@ translate to ISO 20022 → validate → send to TMS.**
 
 **Implemented today:** the ingress boundary (US-PPA-01), the write-ahead
 durability layer (US-PPA-02, including an auto-resume sweep addendum),
-envelope validation (US-PPA-03), and the US-PPA-05/06/07 processing chain —
-classification, correlation, and domestic/cross-border discrimination —
-wired into one real pipeline stage (`pipeline.service.ts`) that runs
-fire-and-forget after every ack, and is reused by the startup sweep.
-US-PPA-04's idempotency check-and-set is built and tested but deliberately
-not called from that stage yet — see the US-PPA-04 Todos addendum. All four
-Epic 8 translation stories are field-mapping-complete (US-PPA-08/09/10/11 —
-pain.001, pain.013, pacs.008, pacs.002), each pinning its own `MsgId`/
-`CreDtTm`. US-PPA-12's local validation against Tazama's real pinned ajv
-schemas (plus the pacs.008 field-completeness check, R-35) now runs
-immediately after each mapping, before anything reaches the still-unbuilt
-send step — a genuine validation failure is a real, immediate dead-letter,
-not a retry candidate. See [Todos](#todos) for the exact per-story
+envelope validation (US-PPA-03), and the full US-PPA-05/06/07/08/09/10/11/12/13
+chain — classification, correlation, domestic/cross-border discrimination,
+translation, local schema validation, and the real send to TMS — wired into
+one real pipeline stage (`pipeline.service.ts`) that runs fire-and-forget
+after every ack, and is reused by the startup sweep. US-PPA-04's idempotency
+check-and-set is claimed immediately around the real send (`dispatch.service.ts`),
+matching FSD §6.6's framing of it as a sent-message dedup set, not a
+decided-to-process flag. US-PPA-13's dispatch includes the retry/backoff/
+jitter policy, the PPA→TMS circuit breaker (wired into the same 503 gate
+US-PPA-02 uses for ValKey/write-ahead-store outages), the pacs.008 post-send
+identifier write-back US-PPA-11 depends on, and the pacs.002-is-terminal
+ValKey state clear (FSD §6.4.4). See [Todos](#todos) for the exact per-story
 breakdown, including what's intentionally deferred and why.
 
-**Not yet implemented:** the send to TMS (US-PPA-13, which is also where the
-idempotency claim now belongs, and where US-PPA-10's own post-send
-`transferId → {InstrId, EndToEndId}` write finally has something real to
-fire after). Every inbound envelope is durably persisted, acknowledged,
-correlated, classified, mapped to its Tazama message type, discriminated
-(for TRANSFER), and locally validated — a genuine, non-duplicate,
-cross-border/non-TRANSFER trigger that passes validation still has nothing
-left to hand off to, so it deliberately stays `pending` until US-PPA-13
-lands. One real, expected consequence of US-PPA-12 actually running:
-this codebase's own pain.001/pain.013/pacs.008 mapping isn't schema-complete
-yet (flagged under those stories' own Todos), so today's real traffic for
-those three message types now dead-letters at the validation step rather
-than reaching the `pending` wall — the validator correctly surfacing an
-already-known gap, not a new bug. That's the remaining gap between "what
-this README describes as PPA's job" and "what's running right now."
+**The "Auth-lib → Auth-service → Keycloak" bearer-token chain (FSD §6.6) is
+now real, not deferred:** `auth.service.ts` logs in against a real, locally
+deployed `auth-service` (`POST /v1/auth/login`), caches the returned Tazama
+JWT, and proactively refreshes it ahead of its own `exp` claim. Verified
+against the actual `auth-service`/`tms-service`/Keycloak stack in
+`../deploy/` (sibling to this repo) — see `deploy/README.md` for that setup.
+One real finding from that verification: our own pinned pacs.002 schema
+(US-PPA-12) matched the live TMS's own validation exactly, with zero changes
+needed. Retry/circuit-breaker numeric defaults (attempts, backoff, failure
+threshold, reset interval) are still flagged placeholders, fully
+configurable via env, pending FSD Open Item #1/R-31's real confirmation.
+
+**Real, expected consequence of US-PPA-12 actually running:** this
+codebase's own pain.001/pain.013/pacs.008 field mapping isn't schema-complete
+yet (flagged under those stories' own Todos — `PmtMtd`/`ReqdAdvcTp`/etc. not
+yet mapped), so today's real traffic for those three message types
+dead-letters at the local-validation step rather than reaching TMS — the
+validator correctly surfacing an already-known gap, not a new bug. pacs.002
+(and pacs.008 when a real `ilpPacket`/cached quote leg are present) already
+validate and dispatch cleanly end to end.
 
 ## Architecture
 
@@ -62,24 +66,31 @@ src/
 ├── clients/
 │   ├── fastify.ts           # HTTPS/mTLS server, ajv validation, swagger
 │   ├── postgres.ts          # Write-ahead/DLQ store connection (pg.Pool)
-│   ├── cache.ts             # ValKey: reachability probe, correlation merge, quote-id-map
+│   ├── cache.ts             # ValKey: reachability probe, correlation merge, quote-id-map, state clear
+│   ├── tms.ts                # US-PPA-13: one PPA->TMS POST attempt (mTLS via undici Agent), real network - istanbul-ignored, injectable for tests
 │   └── metrics-server.ts    # Prometheus scrape endpoint - separate listener, no mTLS
 ├── services/
 │   ├── health.service.ts          # Liveness/readiness logic
 │   ├── write-ahead.service.ts     # Persist, resolve, dead-letter, startup sweep
 │   ├── classification.service.ts  # Trigger + cacheable-content classification, anchor extraction (US-PPA-05)
 │   ├── correlation.service.ts     # Anchor resolution (incl. quote-id-map lookup) + cache-merge orchestration (US-PPA-05/06)
-│   ├── idempotency.service.ts     # US-PPA-04's atomic check-and-set
+│   ├── idempotency.service.ts     # US-PPA-04's atomic check-and-set, claimed/released around the real send (US-PPA-13)
 │   ├── discrimination.service.ts  # US-PPA-07: domestic vs. cross-border, silent discard
-│   ├── metrics.service.ts         # Prometheus counters (prom-client), starting with US-PPA-07's domestic-discard counter
+│   ├── metrics.service.ts         # Prometheus counters/gauges (prom-client) - domestic-discard, local-validation-failed, circuit-breaker state
 │   ├── ilp.service.ts             # US-PPA-10: real ILP v4 packet decode (ilp-packet)
 │   ├── translation.service.ts     # US-PPA-08/09/10/11: pain.001/pain.013/pacs.008/pacs.002 field mapping + MsgId/CreDtTm pins
 │   ├── validation.service.ts      # US-PPA-12: local validation against pinned Tazama ajv schemas + pacs.008 field-completeness check
-│   └── pipeline.service.ts        # Composes US-PPA-05/06/07/08/09/10/11/12 into one real post-ack stage
+│   ├── auth.service.ts            # US-PPA-13: real bearer-token fetch against auth-service (POST /v1/auth/login), cached + proactively refreshed
+│   ├── circuit-breaker.service.ts # US-PPA-13: PPA->TMS circuit breaker state machine (closed/open/half-open)
+│   ├── dispatch.service.ts        # US-PPA-13: claim + retry/backoff/jitter + breaker + success/failure side effects
+│   └── pipeline.service.ts        # Composes US-PPA-05/06/07/08/09/10/11/12/13 into one real post-ack stage
 ├── interfaces/               # Shared TypeScript types, one file per domain
 └── schemas/
     ├── tms/                   # Pinned Tazama ajv schemas (US-PPA-12), vendored verbatim from tms-service
+    ├── ingress-examples.ts    # Real FSD §7 corridor-capture envelopes - feeds both Swagger examples and the Postman collection
     └── ...                    # JSON Schema (envelope) + OpenAPI route schemas + DDL
+
+postman/                       # Postman collection + its generator script (see "API Documentation & Testing Tools" below)
 ```
 
 **Ingress (US-PPA-01):** four per-action POST endpoints
@@ -143,26 +154,29 @@ budget (`WRITE_AHEAD_MAX_ATTEMPTS`) before falling to the DLQ. This is
 distinct from US-PPA-15's _manual_ DLQ replay, which is for entries that are
 genuinely broken, not merely crash-orphaned.
 
-**Pipeline wiring (composes US-PPA-05/06/07/08/09/10/11/12):** `pipeline.service.ts`'s
+**Pipeline wiring (composes US-PPA-05/06/07/08/09/10/11/12/13):** `pipeline.service.ts`'s
 `processEnvelope` is the one real post-persist stage, shared by both live
 traffic and the startup sweep's `reprocess` hook: correlate/merge (US-PPA-06) →
 classify the trigger (US-PPA-05) → domestic/cross-border discrimination for
 TRANSFER (US-PPA-07) → field-mapping for whichever message type the trigger
-produces (pain.001/pain.013/pacs.008/pacs.002 — US-PPA-08/09/10/11, all four
-Tazama message types Epic 8 covers) → local validation against the pinned
-Tazama schema, plus the pacs.008 field-completeness check (US-PPA-12). One
+produces (pain.001/pain.013/pacs.008/pacs.002 — US-PPA-08/09/10/11) → local
+validation against the pinned Tazama schema, plus the pacs.008
+field-completeness check (US-PPA-12) → real dispatch to TMS (US-PPA-13). One
 handler per `{eventType, msgType}` pair (`resolveTranslationHandler`), each
-returning whether the pipeline should continue past it. US-PPA-04's
-idempotency claim is deliberately **not** called from here — see the
-US-PPA-04 Todos addendum below for why; it belongs immediately around the
-still-unbuilt TMS send instead. Each non-error outcome resolves the
-write-ahead entry; a local-validation failure is a genuine, immediate
-dead-letter (`markWriteAheadFailed`, `LOCAL_VALIDATION_FAILED`) — it will
-fail identically on every retry, so there's nothing to gain by leaving it
-`pending`. Only a genuine surviving trigger that _passes_ validation is left
-`pending` and throws past that step, since there is still nothing to send it
-with (US-PPA-13) — the sweep's own bounded retry-then-DLQ budget is what
-decides that entry's fate, not this stage.
+owning its own terminal outcome end to end. US-PPA-04's idempotency claim is
+claimed (and released on failure) immediately around the real send, inside
+`dispatch.service.ts`'s `dispatchToTms` — see the US-PPA-04 Todos addendum
+below for why it doesn't live earlier in the pipeline. Every outcome now
+resolves or dead-letters the write-ahead entry: a local-validation failure
+is a genuine, immediate dead-letter (`LOCAL_VALIDATION_FAILED`) - it would
+fail identically on every retry; a TMS 4xx or exhausted 5xx/timeout retries
+is also a genuine dead-letter (`TMS_CLIENT_ERROR`/`TMS_DELIVERY_FAILED`); a
+successful send resolves the entry, and - for pacs.008/pacs.002 specifically
+
+- writes the identifier back / clears the leg's ValKey state per the AC. The
+  one case still left `pending` on purpose is the PPA→TMS circuit breaker
+  being open at send time - neither claimed nor attempted, so the startup
+  sweep naturally retries it once the breaker allows new sends again.
 
 Called from `router.ts` **fire-and-forget, after** the 200 ack — a deliberate
 choice, not a default: MLA already has its ack, and the FSD's own async design
@@ -218,6 +232,31 @@ dev cert set in `certs/`:
 npm run curl:mtls          # presents the client cert - expect 200
 npm run curl:mtls:reject   # no client cert - expect a TLS handshake failure, not a 401
 ```
+
+## API Documentation & Testing Tools
+
+**Swagger examples:** each of the four ingress endpoints' `/documentation`
+entry carries two real request-body examples (request leg + callback leg),
+selectable from Swagger UI's example dropdown — not invented payloads, the
+FSD §7 corridor capture (DRPP-GP-01) verbatim, the same fixtures
+`translation.service.test.ts` verifies field-by-field. Source of truth:
+`src/schemas/ingress-examples.ts`.
+
+**Postman collection:** `postman/cch-ppa.postman_collection.json` — import
+directly into Postman. Covers PPA's own health/ingress endpoints plus the
+local Tazama test stack (`../deploy`, US-PPA-13): a login request that
+auto-captures the returned token into a collection variable
+(`{{tazamaToken}}`), and a sample `POST /v1/evaluate/iso20022/pacs.002.001.12`
+that reuses it. Set `tazamaUsername`/`tazamaPassword` (collection variables)
+to a real local-stack user before running Login. Regenerate after changing
+`ingress-examples.ts`:
+
+```bash
+npm run postman:generate
+```
+
+This reads from `build/`, not `src/` — it rebuilds first, so the collection
+can never silently drift from what Swagger shows or what the tests verify.
 
 ## Docker / Deployment
 
@@ -279,6 +318,7 @@ push.
 - [x] Configure the mTLS allow-list to contain exactly MLA's certificate (or its CA)
 - [x] Wire `/health/live` and `/health/ready` to their respective, instance-local-only scopes
 - [x] Write tests (Jest) covering the four POST endpoints (valid/invalid envelope) and each health endpoint's behaviour
+- [x] Added real Swagger request-body examples (two per endpoint: request leg + callback leg) — the FSD §7 corridor capture verbatim, not invented, selectable from Swagger UI's example dropdown; source of truth `src/schemas/ingress-examples.ts`. Started a Postman collection alongside it (`postman/`), generated from the same fixtures so it can't drift — see the "API Documentation & Testing Tools" section above
 - [ ] 🚩 DEFERRED: mTLS handshake test — valid certificate accepted, missing/unrecognised certificate rejected at the TLS layer. Needs real self-signed certs (CA, valid client leaf, untrusted leaf) and a live HTTPS handshake; not coverable via Fastify's `inject()`. See `TODO(US-PPA-01 follow-up)` in `src/clients/fastify.ts`.
 
 ### US-PPA-02 — Write-Ahead Persist Before Acknowledging MLA
@@ -289,7 +329,7 @@ push.
 - [x] Write tests (Jest) covering: reachable, unreachable, a write failure after a successful reachability check (`__tests__/router.test.ts`, `__tests__/write-ahead.service.test.ts`) — against `pg-mem`, not a real Postgres
 - [x] Write-ahead store technology confirmed: **PostgreSQL** (FSD §4.7's hosting-location decision has landed). Schema in `src/schemas/write-ahead.ts`; sizing against peak TPS (125) not yet load-tested.
 - [x] Step-1 gate now also checks ValKey reachability (`src/clients/cache.ts`, ioredis) — 503 if either it or the write-ahead store is unreachable. `/health/ready` still deliberately excludes ValKey, per the FSD's shared-dependency reasoning.
-- [ ] 🚩 DEFERRED: step-1 gate does not yet check the PPA→TMS circuit breaker (US-PPA-13) — that story/client doesn't exist in this repo yet.
+- [x] RESOLVED (US-PPA-13): step-1 gate now also checks the PPA→TMS circuit breaker (`isTmsCircuitOpen`) — 503 while tripped, same reasoning as the ValKey/write-ahead-store checks above.
 - [x] Real-Postgres smoke test run manually against `docker-compose.yml` (schema created at boot, `POST /QUOTES` → 200 → row persisted → `/health/ready` true). Not yet automated as a Jest integration test — `pg-mem` remains the automated coverage.
 - [x] Real-ValKey smoke test run manually against `docker-compose.yml`'s new `valkey` service — `POST /QUOTES` → 200 with ValKey up, → 503 with it stopped, `/health/ready` unaffected either way. Not yet automated as a Jest integration test — `ioredis-mock` remains the automated coverage.
 - [ ] 🚩 DEFERRED: confirming MLA doesn't advance its Kafka offset on a 503 — MLA-side behavior, outside this repo's test surface.
@@ -359,7 +399,7 @@ Scope correction along the way: this check applies only to **trigger** events (Q
 
 **Addendum — claim ordering vs. crash recovery.** `claimTriggerOnce` was initially wired into `pipeline.service.ts` right after `classifyTrigger`, before any translation existed. That's wrong: FSD §6.6 frames this set as existing "to avoid inserting duplicate transaction history into Tazama's graph" on a resend — i.e. the claim should represent a message actually having been **sent**, not a decision to process one. Claiming this early meant a crash between the claim and the (still nonexistent) send would leave the entry `pending`; the startup sweep's retry would then find the pair already claimed — indistinguishable from a genuine duplicate — and silently mark the entry `completed` with no message ever sent. No DLQ entry, no alert, transaction lost.
 
-Fixed by moving the call site: `claimTriggerOnce` is no longer invoked from `pipeline.service.ts` at all. It now belongs immediately around the actual TMS send (US-PPA-13) — claim, send, release the claim on a failed send so a retry can still send — which doesn't exist yet. `idempotency.service.ts`'s own function and tests are unaffected; only its call site moved (out, pending US-PPA-13). See `pipeline.service.ts`'s doc comment for the full reasoning.
+Fixed by moving the call site: `claimTriggerOnce` is no longer invoked from `pipeline.service.ts` at all. As of US-PPA-13 it's claimed (and, on a 4xx or exhausted-retries failure, released via the new `releaseTriggerClaim`) immediately around the real TMS send, inside `dispatch.service.ts`'s `dispatchToTms`. `idempotency.service.ts`'s own function and tests were unaffected by the original move; the new `releaseTriggerClaim` function and its own tests came with US-PPA-13. See `pipeline.service.ts`'s doc comment for the full reasoning.
 
 ### US-PPA-05 — Classify Each Event's Trigger and Caching Behaviour
 
@@ -429,7 +469,7 @@ A domestic discard calls `resolveWriteAhead`, not just the counter — leaving t
 
 ### US-PPA-08 — Translate Quote Request to pain.001.001.11
 
-Scoped to mapping + same-step cache-write only for this pass — local schema validation (US-PPA-12) and the TMS send (US-PPA-13) don't exist yet, so `pipeline.service.ts`'s Epic 7 wall narrows to "no validator/sender exists yet" rather than being resolved here. `GrpHdr.MsgId`/`CreDtTm` pin into the existing correlation cache (`TransactionState`) rather than a separate store, reusing US-PPA-05/06's TTL and lifecycle as-is.
+Scoped to mapping + same-step cache-write for this story's own pass — local schema validation (US-PPA-12) and the TMS send (US-PPA-13) landed in later passes and are now both wired in after this mapping (see those stories' own Todos). `GrpHdr.MsgId`/`CreDtTm` pin into the existing correlation cache (`TransactionState`) rather than a separate store, reusing US-PPA-05/06's TTL and lifecycle as-is.
 
 This story is what first surfaced the US-PPA-04 claim-ordering issue (see that story's addendum above) — pain.001 is the first real work done past trigger classification, so it's the first thing that would have exercised the crash-recovery gap. Fixed at the US-PPA-04 level before this story's own logic was built on top of it.
 
@@ -439,9 +479,9 @@ This story is what first surfaced the US-PPA-04 claim-ordering issue (see that s
 - [x] Same-step cache write: already satisfied by US-PPA-06's existing behaviour — `classifyCacheable` caches the QUOTE request's **whole body** under `state.quote` (not a curated subset), so payer identity/`transactionType`/`note` are already available to US-PPA-10 without new code
 - [ ] 🚩 R-13 (unconfirmed): `Amt.InstdAmt`'s correct source for `amountType: RECEIVE` is unconfirmed against the FSD. Implemented for the request's own `amount` field regardless of `amountType` for now (matches the SEND case verified against FSD §7); RECEIVE correctness unconfirmed, not guessed further
 - [ ] 🚩 Field-direction flag (new, unconfirmed): `EqvtAmt.CcyOfTrf`/`XchgRateInf.UnitCcy` are a best-effort ISO 20022 reading — no full worked pain.001 JSON sample exists in the FSD to verify direction against (unlike pacs.008's §7 sample). Worth confirming once US-PPA-12's real schema validation or a Tazama-side worked example is available. See `translation.service.ts`'s `buildEqvtAmt` doc comment
-- [x] Wired into `pipeline.service.ts`: the QUOTE-request branch now calls `resolvePain001Pin` + `buildPain001` before the Epic 7 throw — narrows the wall, doesn't remove it (validation/send still don't exist)
+- [x] Wired into `pipeline.service.ts`: the QUOTE-request branch calls `resolvePain001Pin` + `buildPain001`, then (as of US-PPA-12/13) local validation and the real TMS send
 - [x] Write tests (Jest) — `translation.service.test.ts`: full field mapping against FSD §7's worked example (DRPP-GP-01) with exact numbers, the MSISDN fallback, `MsgId`/`CreDtTm` pin-and-reuse-on-retry, FXQUOTE-callback-present vs. request-only vs. absent, and the FX-linkage-present-but-no-callback degraded/audit-log case
-- [ ] 🚩 NOT WIRED (partial, by design): validation and send-to-TMS remain stubbed pending US-PPA-12/US-PPA-13 — this story only narrows, not removes, the Epic 7 wall
+- [x] RESOLVED (US-PPA-12/13): validation and send-to-TMS are now both wired in past this mapping - see those stories' own Todos. One real consequence: this message isn't schema-complete (next bullet), so today's real pain.001 output dead-letters at the validation step rather than reaching TMS - a genuine, already-known gap being surfaced correctly, not new breakage
 - [ ] 🚩 Not schema-complete (deliberate): `Pain001Message` (`src/interfaces/translation.ts`) only carries the fields this story's AC names. Tazama's real pain.001 schema requires more (`PmtMtd`, `ReqdAdvcTp`, `ReqdExctnDt`, `ChrgBr`, `PmtTpInf`, `RgltryRptg`, `SplmtryData`, full `DbtrAcct`/`DbtrAgt`/`CdtrAgt`/`CdtrAcct` identifiers, among others) — left out rather than filled with invented values; US-PPA-12's validation pass should surface the true remaining gap, not a guess made here
 
 **Addendum — `EqvtAmt` sources from the FXQUOTE callback, not the request.** The FX quote request (`POST /fxQuotes`) body carries `sourceAmount` but only the _currency_ of `targetAmount` — the agreed amount on both sides is only known once the FXP responds (FSD §7: "targetAmount has no amount yet; only the currency is known at request time"). `buildEqvtAmt` reads `state.fxQuoteCallback`, not `state.fxQuote`, for that reason — using the request alone would either omit `EqvtAmt` (undercounting genuine FX cases) or, worse, silently produce a `targetAmount` of zero.
@@ -453,7 +493,7 @@ This story is what first surfaced the US-PPA-04 claim-ordering issue (see that s
 - [x] `GrpHdr.MsgId`/`CreDtTm`: PPA-generated and pinned via the same `resolvePin` mechanism as pain.001 (factored into one shared helper, keyed by message type) — never copied from the callback's `extensionList`, even though one is present on the wire
 - [x] `XchgRateInf` correctly absent from pain.013 (no such element in Tazama's schema, and `Pain013Message`'s own type has no field for it) — not carried through even when cached FX data exists
 - [x] Same-step cache write: already satisfied by existing US-PPA-06 behaviour, same as US-PPA-08 — `classifyCacheable` already caches the QUOTE callback's whole body under `state.quoteCallback`
-- [x] Wired into `pipeline.service.ts`'s QUOTE-callback branch, narrowing the Epic 7 wall the same way US-PPA-08 did
+- [x] Wired into `pipeline.service.ts`'s QUOTE-callback branch, same as US-PPA-08, now including local validation (US-PPA-12) and the real TMS send (US-PPA-13)
 - [x] Write tests (Jest) — `translation.service.test.ts`: field mapping against FSD §7's worked quote-callback example, the `extensionList` `ChrgBr` lookup (present and absent), `PyeeFinSvcsPrvdrComssn`'s presence being conditional, and `MsgId`/`CreDtTm` pin-and-reuse independent of `pain001Pin`
 - [ ] 🚩 OUT OF SCOPE for this pass: the FSD §6.4.6 timeout-log/dual-flag behaviour (R-32) and the explicit "pain.013 is never synthesized" prohibition (R-04) — both are cross-cutting error-handling/audit concerns spanning multiple stories, not specific to pain.013's own field assembly; belong with a dedicated audit-log/error-handling pass, not built ad hoc here
 
@@ -466,7 +506,7 @@ This story is what first surfaced the US-PPA-04 claim-ordering issue (see that s
 - [x] Log (not silently accept) discrepancy between the ILP packet's advisory `transactionType.initiatorType` and the quote request's authoritative one — reproduces the exact conflict FSD §7's own worked example documents (BUSINESS vs. CONSUMER)
 - [x] `Purp.Cd` resolution: only one `{scenario, initiatorType} → code` mapping is confirmed by the FSD (`TRANSFER`/`CONSUMER` → `MP2P`) — implemented as a small lookup table with that one entry; anything else is logged and left unmapped rather than guessed at a translation rule the FSD never states
 - [ ] 🚩 Partial (not the full FSD §6.4.3 table): only two degraded cases are implemented explicitly — missing/undecodable `ilpPacket` (whole message degrades: no `transactionId`/payee identity) and no cached FX-quote callback (`InstdAmt`/`XchgRate` both omitted, matching pain.001's `EqvtAmt` pattern). Other rows of §6.4.3's table (e.g. quote callback never cached) aren't separately handled — fields from a missing cache source come back empty/absent naturally (the same `readString`/`readMoney` helpers already return `undefined` for absent sources), but no dedicated audit-log flag exists yet for each specific row
-- [ ] 🚩 DEFERRED: the post-send correlation-state write (`transferId → {InstrId, EndToEndId}`, needed by US-PPA-11) is specified as happening "after the pacs.008 is sent successfully" — there is no real send yet (US-PPA-13), so this can't genuinely fire on this pass. Field-mapping is built and tested standalone; the write itself waits for real send, same wall as US-PPA-08's validation/send gap
+- [x] RESOLVED (US-PPA-13): the post-send correlation-state write (`transferId → {InstrId, EndToEndId}`) now happens for real, in `dispatch.service.ts`'s `dispatchToTms`, immediately after a successful pacs.008 send - see US-PPA-11/13's own Todos
 - [x] Write tests (Jest) — `translation.service.test.ts` + `ilp.service.test.ts`: the full mapping checked field-by-field against FSD §7's worked pacs.008 JSON (including the documented initiatorType conflict), the ILP decode/round-trip and its failure path, the domestic-currency (no FX callback) case, and pin-and-reuse
 - [ ] 🚩 OUT OF SCOPE for this pass: R-35's regression AC (asserting `EndToEndId`/`Dbtr`/`Cdtr`/`DbtrAcct`/`CdtrAcct` presence) and R-32's dual-flag extension — both are testing/audit refinements layered on top of the mapping itself, not the mapping's own correctness; the underlying mapping is covered by this story's own tests
 - [x] Wired into `pipeline.service.ts`'s TRANSFER-request branch (after domestic/cross-border discrimination), narrowing the Epic 7 wall the same way US-PPA-08/09 did
@@ -477,7 +517,7 @@ This story is what first surfaced the US-PPA-04 claim-ordering issue (see that s
 
 - [x] Implement `TxSts` translation — `translateTxSts` (COMMITTED→ACSC, ABORTED→RJCT, RESERVED→ACSP; error callback→RJCT, checked before this is even reached) and the rest of the field mapping (`AccptncDtTm`, `InstgAgt`/`InstdAgt` from fspiop headers — direction reverses relative to pacs.008 — `ChrgsInf`)
 - [x] Implement identifier resolution — `resolveOriginalIds`, against the cached pacs.008 mapping US-PPA-10 is meant to write
-- [ ] 🚩 DEFERRED (depends on US-PPA-10's own deferred item above): since US-PPA-10 can't yet write the real `transferId → {InstrId, EndToEndId}` mapping (no real send exists), this story's identifier resolution has nothing genuine to resolve against in the live pipeline yet — it comes back empty and logged. The resolution function itself is built and tested against an injected `pacs008SentIds` (a new read-side-only `TransactionState` field — see its doc comment), so its own logic is verified independently of the write that's still missing
+- [x] RESOLVED (US-PPA-13): `resolveOriginalIds` now has something genuine to resolve against in the live pipeline — `dispatchToTms` writes the real `transferId → {InstrId, EndToEndId}` mapping immediately after a successful pacs.008 send. Still comes back empty/logged for a leg whose pacs.008 hasn't succeeded yet (out-of-order arrival, pacs.008 still failing local validation, etc.) — that's the correct degraded behaviour, not a bug
 - [x] `GrpHdr.MsgId`/`CreDtTm`: PPA-generated and pinned via the same shared `resolvePin` mechanism as pain.001/013/pacs.008, never copied from the fulfil's `extensionList.GrpHdr.MsgId` even though present on the wire (FSD §6.5.4 — the story correctly follows this over §6.4.3's contradicting table, R-11 is an FSD-owed fix, not a story issue)
 - [x] Error-callback path: `TxSts = RJCT`, `ChrgsInf = []`, `AccptncDtTm` absent, error code/description logged only (no `StsRsnInf` field exists in Tazama's schema) — same `buildPacs002` handles both the fulfil and error-callback cases, matching `classifyTrigger`'s existing collapse of both onto TRANSFER+callback
 - [x] Write tests (Jest) — `translation.service.test.ts`: full mapping against FSD §7's worked pacs.002 example, `COMMITTED`/`ABORTED`/`RESERVED` translation (`it.each`), an unrecognised-`transferState` case (omitted, not guessed), the error-callback path, and the empty-identifiers case when no `pacs008SentIds` is cached
@@ -495,6 +535,25 @@ This story is what first surfaced the US-PPA-04 claim-ordering issue (see that s
 - [ ] 🚩 REAL, EXPECTED CONSEQUENCE: this codebase's own pain.001/pain.013/pacs.008 mapping is not schema-complete yet (already flagged under US-PPA-08/09/10's own Todos — `PmtMtd`/`ReqdAdvcTp`/`ReqdExctnDt`/`RgltryRptg`/`SplmtryData`/etc. not yet mapped), so today's real traffic dead-letters at this step for those three message types until that mapping gap closes — this is the validator correctly surfacing an existing gap, not a bug introduced here. pacs.002 and pacs.008 (when a real `ilpPacket`/cached quote leg are present) already validate cleanly
 - [ ] 🚩 DEFERRED: no DLQ client beyond the existing write-ahead-store `failed` status exists (nothing separately pages/alerts beyond the new Prometheus counter) — reusing the existing store was a deliberate choice (see above), not an oversight, but a dedicated alerting integration is still out of scope for this pass
 
+### US-PPA-13 — Send Validated Messages to Tazama TMS
+
+- [x] Implemented version-pinned dispatch — `clients/tms.ts`'s `postToTms`: `POST {TMS_BASE_URL}/v1/evaluate/iso20022/{isoMessageType}` (`IsoMessageType`'s own enum values already are the exact version-pinned suffixes, no separate lookup table needed), `Content-Type: application/json`, one attempt per call - retry/backoff is `dispatch.service.ts`'s job, not this client's
+- [x] Implemented mTLS - a real `undici.Agent` built from `TMS_MTLS_{CERT,KEY,CA}_PATH` (PEM files, same convention as the inbound server's `MTLS_*` config), lazily constructed once and reused. `fetchImpl`/`dispatcherFactory` are injectable so `postToTms` is unit-tested without a real TLS handshake (`tms.test.ts`) - real callers use the defaults
+- [x] RESOLVED: implemented the real "Auth-lib → Auth-service → Keycloak" bearer-token chain (FSD §6.6) - `auth.service.ts`'s `getBearerToken` logs in against auth-service's real `POST /v1/auth/login` (username/password from `TMS_AUTH_USERNAME`/`TMS_AUTH_PASSWORD`), caches the returned Tazama JWT, and proactively refreshes 30s ahead of its own `exp` claim (decoded, not verified - verification is TMS's job). Concurrent callers around expiry share one in-flight login rather than each triggering their own. Verified against a real, locally deployed `auth-service`/`tms-service`/Keycloak stack - see `deploy/README.md` (sibling directory to this repo) for that setup and what it does/doesn't prove
+- [x] Verified live: a schema-valid pacs.002 sent to the real local `tms-service` with no token returned a genuine `401 Unauthorized` (auth enforcement is real, not assumed) using our exact pinned US-PPA-12 schema fixture with zero changes needed - direct confirmation the pinned schema matches what the live service actually enforces
+- [x] Implemented the retry/backoff/jitter policy - `dispatch.service.ts`'s `sendWithRetry`: up to `TMS_RETRY_MAX_ATTEMPTS` (default 3) on 5xx/timeout, exponential backoff (`TMS_RETRY_BASE_DELAY_MS`, default 1s, doubling per attempt) plus up to 50% jitter, reusing the exact same pinned message/`MsgId` on every retry (never rebuilt - the retry loop only re-sends, it never calls back into `translation.service.ts`). A 4xx never retries (AC)
+- [x] Implemented the PPA→TMS circuit-breaker state machine - `circuit-breaker.service.ts`: classic closed/open/half-open, driven entirely by real send attempts rather than a background poller (`isTmsCircuitOpen` itself performs the open→half-open transition once `TMS_BREAKER_RESET_INTERVAL_MS` has elapsed, letting exactly the next attempt through as the health probe). Trips after `TMS_BREAKER_FAILURE_THRESHOLD` (default 5) consecutive 5xx/timeout failures **across messages** - every failed attempt counts, not just per-message exhaustion; a 4xx is breaker-neutral (a payload problem, not a TMS-health signal)
+- [x] Wired the breaker's open state into US-PPA-02's per-request 503 gate (`router.ts`'s `acknowledge`) - back-pressures MLA the same way a ValKey/write-ahead-store outage already does, rather than acking events PPA already knows it can't deliver
+- [x] Exposed the breaker state as a metric per US-MON-01 - `ppa_tms_circuit_breaker_state` (Gauge: 0=closed, 1=half-open, 2=open), same registry as US-PPA-07's/US-PPA-12's counters
+- [x] Wired `claimTriggerOnce`/the new `releaseTriggerClaim` (US-PPA-04) immediately around the real send, inside `dispatchToTms` - claimed before attempting, released on a 4xx or exhausted-retries dead-letter (a corrected/retried resend must not be blocked as a false duplicate), never released on success (the permanent dedup record)
+- [x] Implemented every AC-specified success side effect in `dispatchToTms`: pacs.008's post-send `{InstrId, EndToEndId}` write-back (US-PPA-10/11 dependency, via `mergeState`'s new `pacs008SentIds` field - also fixed `cache.ts`'s `hashToState`, which declared the field but never actually parsed it back out of the hash); pacs.002-is-terminal ValKey state clear (FSD §6.4.4, "not simply on pacs.008" - new `clients/cache.ts` `clearState`); write-ahead resolve on any success
+- [x] Retry/breaker numeric defaults (attempts, backoff, threshold, interval) are configurable via env with placeholder defaults borrowed from the FSD's only concretely-stated numeric precedent elsewhere in the same document (the analogous MLA→PPA retry) - explicitly flagged, per your instruction, pending FSD Open Item #1/R-31's real confirmation
+- [x] Write tests (Jest) covering: successful send (and its type-specific side effects), a 5xx retried then succeeding (same `postToTmsFn` call, same message, backoff invoked), a 4xx dead-letter with claim release, retry exhaustion, a duplicate claim resolving without a send attempt, the circuit breaker's full closed→open→half-open→closed/open cycle, and the breaker-open gate leaving an entry untouched rather than dead-lettering it (`tms.test.ts`, `dispatch.service.test.ts`, `circuit-breaker.service.test.ts`, `auth.service.test.ts`, plus `idempotency.service.test.ts`'s new `releaseTriggerClaim` cases and a `pipeline.service.test.ts` end-to-end case)
+- [x] VERIFIED LIVE (real Keycloak realm/client/user, real credentials): login succeeds (`200`, real signed RS256 JWT), and all four `/v1/evaluate/iso20022/*` routes pass real tenant extraction + a real per-route Keycloak client-role check (`POST_V1_EVALUATE_ISO20022_{PAIN_001_001_11,PAIN_013_001_09,PACS_008_001_10,PACS_002_001_12}` - one role per route, checked after tenant extraction, confirmed from `tms-service`'s own `authHandler.ts`; not documented anywhere in the FSD or either service's own README - discovered by reading `router.ts`'s `routePrivilege` map). Past that point `tms-service` fails with a genuine Postgres `relation "pacs008" does not exist` - Tazama's own schema isn't provisioned by the local test deployment, a separate, out-of-scope gap (see `deploy/README.md`'s "Verified live" section), not a PPA defect
+- [ ] 🚩 TO CONFIRM before this is genuinely production-ready: the real FSD Open Item #1/R-31 retry/breaker numbers (the Keycloak-side setup itself is now done and verified, see above)
+- [ ] 🚩 KNOWN GAP, not this story's to fix: `tms-service` itself has no TLS of its own (confirmed from its source) - real mTLS enforcement happens at a gateway/mesh layer in actual deployments. PPA's own mTLS client code is real and complete regardless; only the local test deployment runs plain HTTP to TMS. See `deploy/docker-compose.yaml`'s top-of-file note
+- [x] VERIFIED LIVE, at the code level (not just curl): ran PPA's actual built `getBearerToken()`/`postToTms()` - zero injected fakes - against the live local stack. Got a real token, sent a real pacs.002, got back the exact same classified `server-error` (500, `relation "pacs008" does not exist`) as the curl tests - confirms the production code path behaves identically to what curl already proved, not just the wire protocol in isolation
+
 ## Scripts
 
 | Command                                          | Purpose                                                                                                       |
@@ -505,3 +564,4 @@ This story is what first surfaced the US-PPA-04 claim-ordering issue (see that s
 | `npm run lint` / `npm run fix`                   | Check / auto-fix lint & format issues                                                                         |
 | `npm run curl:mtls` / `npm run curl:mtls:reject` | Manually verify the real mTLS handshake (needs a running server, see [Local Development](#local-development)) |
 | `npm run clean`                                  | Remove `build/`, `node_modules/`, `coverage/`, lockfile                                                       |
+| `npm run postman:generate`                       | Rebuild, then regenerate `postman/cch-ppa.postman_collection.json` from `src/schemas/ingress-examples.ts`     |

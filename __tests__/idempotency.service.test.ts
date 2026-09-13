@@ -2,7 +2,7 @@ import { beforeEach, describe, expect, it } from '@jest/globals';
 import { mockPool } from './helpers/postgres-mock.js';
 import { IsoMessageType } from '../src/interfaces/classification.js';
 
-const { claimTriggerOnce } = await import('../src/services/idempotency.service.js');
+const { claimTriggerOnce, releaseTriggerClaim } = await import('../src/services/idempotency.service.js');
 
 describe('idempotency.service', () => {
   beforeEach(async () => {
@@ -40,5 +40,25 @@ describe('idempotency.service', () => {
       claimTriggerOnce('race-1', IsoMessageType.Pacs002),
     ]);
     expect(results.filter(Boolean)).toHaveLength(1);
+  });
+
+  describe('releaseTriggerClaim (US-PPA-13)', () => {
+    it('allows a fresh claim after releasing a prior one - a corrected/retried resend is not blocked as a false duplicate', async () => {
+      await claimTriggerOnce('transfer-1', IsoMessageType.Pacs002);
+      await releaseTriggerClaim('transfer-1', IsoMessageType.Pacs002);
+      expect(await claimTriggerOnce('transfer-1', IsoMessageType.Pacs002)).toBe(true);
+    });
+
+    it('releasing a pair that was never claimed is a harmless no-op', async () => {
+      await expect(releaseTriggerClaim('never-claimed', IsoMessageType.Pain001)).resolves.toBeUndefined();
+    });
+
+    it('only releases the exact {id, isoMessageType} pair, leaving other pairs for the same id untouched', async () => {
+      await claimTriggerOnce('leg-1', IsoMessageType.Pain001);
+      await claimTriggerOnce('leg-1', IsoMessageType.Pain013);
+      await releaseTriggerClaim('leg-1', IsoMessageType.Pain001);
+      expect(await claimTriggerOnce('leg-1', IsoMessageType.Pain001)).toBe(true); // released, re-claimable
+      expect(await claimTriggerOnce('leg-1', IsoMessageType.Pain013)).toBe(false); // untouched, still claimed
+    });
   });
 });

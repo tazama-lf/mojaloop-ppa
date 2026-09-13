@@ -15,6 +15,14 @@ const DEFAULT_CACHE_PORT = 6379;
 const DEFAULT_CACHE_DB = 0;
 const DEFAULT_CORRELATION_TTL_SECONDS = 300;
 const DEFAULT_METRICS_PORT = 9464; // OpenTelemetry/Prometheus convention for a Node.js exporter's default port
+// US-PPA-13: FSD Open Item #1/R-31 leaves these unconfirmed - defaults borrowed from the FSD's own
+// stated MLA->PPA precedent (3 attempts, 1s/2s/4s backoff+jitter), not a real confirmed PPA->TMS number.
+const DEFAULT_TMS_TIMEOUT_MS = 5000;
+const DEFAULT_TMS_RETRY_MAX_ATTEMPTS = 3;
+const DEFAULT_TMS_RETRY_BASE_DELAY_MS = 1000;
+const DEFAULT_TMS_BREAKER_FAILURE_THRESHOLD = 5;
+const DEFAULT_TMS_BREAKER_RESET_INTERVAL_MS = 30000;
+const DEFAULT_TMS_AUTH_FALLBACK_TTL_MS = 300000; // 5 minutes - defensive only, see TmsConfig's doc comment
 
 const readString = (name: string, fallback?: string): string => {
   const value = process.env[name];
@@ -84,6 +92,29 @@ export const configuration: Configuration = {
   metrics: {
     host: readString('METRICS_HOST', '0.0.0.0'),
     port: readNumber('METRICS_PORT', DEFAULT_METRICS_PORT),
+  },
+  tms: {
+    baseUrl: readString('TMS_BASE_URL', 'https://localhost:9443'),
+    mtls: {
+      certPath: readString('TMS_MTLS_CERT_PATH', 'certs/ppa-client.crt'),
+      keyPath: readString('TMS_MTLS_KEY_PATH', 'certs/ppa-client.key'),
+      caPath: readString('TMS_MTLS_CA_PATH', 'certs/tms-server-ca.crt'),
+    },
+    timeoutMs: readNumber('TMS_TIMEOUT_MS', DEFAULT_TMS_TIMEOUT_MS),
+    retry: {
+      maxAttempts: readNumber('TMS_RETRY_MAX_ATTEMPTS', DEFAULT_TMS_RETRY_MAX_ATTEMPTS),
+      baseDelayMs: readNumber('TMS_RETRY_BASE_DELAY_MS', DEFAULT_TMS_RETRY_BASE_DELAY_MS),
+    },
+    circuitBreaker: {
+      failureThreshold: readNumber('TMS_BREAKER_FAILURE_THRESHOLD', DEFAULT_TMS_BREAKER_FAILURE_THRESHOLD),
+      resetIntervalMs: readNumber('TMS_BREAKER_RESET_INTERVAL_MS', DEFAULT_TMS_BREAKER_RESET_INTERVAL_MS),
+    },
+    auth: {
+      loginUrl: readString('TMS_AUTH_LOGIN_URL', 'http://localhost:3020/v1/auth/login'),
+      username: readString('TMS_AUTH_USERNAME', ''),
+      password: readString('TMS_AUTH_PASSWORD', ''),
+      fallbackTtlMs: readNumber('TMS_AUTH_FALLBACK_TTL_MS', DEFAULT_TMS_AUTH_FALLBACK_TTL_MS),
+    },
   },
   docsInsecureHttp: readBoolean('DOCS_INSECURE_HTTP', false),
 };
