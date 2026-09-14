@@ -91,6 +91,9 @@ const collection = {
     { key: 'tazamaUsername', value: '' },
     { key: 'tazamaPassword', value: '' },
     { key: 'tazamaToken', value: '' },
+    { key: 'operatorBaseUrl', value: 'https://localhost:3010' },
+    { key: 'dlqReplayId', value: 'REPLACE_WITH_ID' },
+    { key: 'dlqReplayMsgType', value: 'request' },
   ],
   item: [
     {
@@ -122,6 +125,31 @@ const collection = {
     {
       name: 'Tazama local test stack (US-PPA-13, see ../deploy)',
       item: [authLogin, tmsEvaluate('Evaluate pacs.002.001.12', 'pacs.002.001.12', samplePacs002)],
+    },
+    {
+      name: 'PPA - Operator (US-PPA-15/17)',
+      description:
+        'mTLS-only listener (OPERATOR_PORT, default 3010) - a client certificate must be configured in Postman’s own ' +
+        'Certificate manager (Settings → Certificates) for operatorBaseUrl, since client certs are not portable via a ' +
+        'collection export. curl works without that setup: npm run curl:operator:replay (see package.json).',
+      item: [
+        {
+          name: 'Replay a DLQ entry',
+          request: {
+            method: 'POST',
+            header: [{ key: 'Content-Type', value: 'application/json' }],
+            url: {
+              raw: '{{operatorBaseUrl}}/dlq/{{dlqReplayId}}/{{dlqReplayMsgType}}/replay',
+              host: ['{{operatorBaseUrl}}'],
+              path: ['dlq', '{{dlqReplayId}}', '{{dlqReplayMsgType}}', 'replay'],
+            },
+            description:
+              'id/msgType together identify the write_ahead row (keyed by both, not id alone - a request and its ' +
+              'callback can share the same id). Outcome in the response body: resumed | failed (200), notFound (404), ' +
+              'notFailed - not a DLQ entry (409), deferred - PPA→TMS circuit breaker open, retry shortly (503).',
+          },
+        },
+      ],
     },
   ],
 };

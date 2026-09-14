@@ -14,6 +14,8 @@ const DEFAULT_SWEEP_MAX_ATTEMPTS = 3;
 const DEFAULT_CACHE_PORT = 6379;
 const DEFAULT_CACHE_DB = 0;
 const DEFAULT_CORRELATION_TTL_SECONDS = 300;
+const DEFAULT_PARK_THRESHOLD_SECONDS = 30; // US-PPA-16: park when <=30s of TTL remain
+const DEFAULT_PARK_SCAN_INTERVAL_MS = 10000; // 10s - fine enough granularity relative to the 30s default threshold
 const DEFAULT_METRICS_PORT = 9464; // OpenTelemetry/Prometheus convention for a Node.js exporter's default port
 // US-PPA-13: FSD Open Item #1/R-31 leaves these unconfirmed - defaults borrowed from the FSD's own
 // stated MLA->PPA precedent (3 attempts, 1s/2s/4s backoff+jitter), not a real confirmed PPA->TMS number.
@@ -91,6 +93,8 @@ export const configuration: Configuration = {
     ...(cachePassword === undefined ? {} : { password: cachePassword }),
     db: readNumber('CACHE_DB', DEFAULT_CACHE_DB),
     correlationTtlSeconds: readNumber('CACHE_CORRELATION_TTL_SECONDS', DEFAULT_CORRELATION_TTL_SECONDS),
+    parkThresholdSeconds: readNumber('CACHE_PARK_THRESHOLD_SECONDS', DEFAULT_PARK_THRESHOLD_SECONDS),
+    parkScanIntervalMs: readNumber('CACHE_PARK_SCAN_INTERVAL_MS', DEFAULT_PARK_SCAN_INTERVAL_MS),
   },
   metrics: {
     host: readString('METRICS_HOST', '0.0.0.0'),

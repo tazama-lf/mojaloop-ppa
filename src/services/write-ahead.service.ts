@@ -6,6 +6,7 @@ import type { EventEnvelope } from '../interfaces/event-envelope.js';
 import { WriteAheadStatus, type ReplayOutcome, type WriteAheadEntry, type WriteAheadSweepResult } from '../interfaces/write-ahead.js';
 import { loggerService } from '../logger.js';
 import { classifyTrigger } from './classification.service.js';
+import { isTmsCircuitOpen } from './circuit-breaker.service.js';
 import { writeAuditLog } from './audit-log.service.js';
 import { recordDlqWrite } from './metrics.service.js';
 
@@ -15,6 +16,12 @@ import { recordDlqWrite } from './metrics.service.js';
  * `write` is the durable-ack gate: PPA must not return 200 to MLA until this
  * resolves. `resolve`/`markFailed` are the entry's lifecycle, driven by later
  * pipeline stages (US-PPA-02 Method step 5) - not called from this story.
+ *
+ * Every function below takes both `id` and `msgType` to address a row - see
+ * `schemas/write-ahead.ts`'s doc comment for why `id` alone is not unique
+ * (a real, found-and-fixed data-integrity bug: request and callback share
+ * an `id`, so a single-column key let one silently overwrite the other's
+ * `envelope` mid-flight).
  */
 
 const NO_ATTEMPTS = 0;
@@ -48,27 +55,30 @@ export async function writeAhead(envelope: EventEnvelope): Promise<void> {
   await getPool().query(
     `INSERT INTO write_ahead (id, correlation_id, event_type, msg_type, envelope, status)
      VALUES ($1, $2, $3, $4, $5, $6)
-     ON CONFLICT (id) DO UPDATE SET envelope = EXCLUDED.envelope, updated_at = now()`,
+     ON CONFLICT (id, msg_type) DO UPDATE SET envelope = EXCLUDED.envelope, updated_at = now()`,
     [envelope.id, envelope.correlationId, envelope.eventType, envelope.msgType, JSON.stringify(envelope), WriteAheadStatus.Pending],
   );
 }
 
-export async function resolveWriteAhead(id: string): Promise<void> {
-  await getPool().query('UPDATE write_ahead SET status = $1, updated_at = now() WHERE id = $2', [WriteAheadStatus.Completed, id]);
+export async function resolveWriteAhead(id: string, msgType: string): Promise<void> {
+  await getPool().query('UPDATE write_ahead SET status = $1, updated_at = now() WHERE id = $2 AND msg_type = $3', [
+    WriteAheadStatus.Completed,
+    id,
+    msgType,
+  ]);
 }
 
 /** `isoMessageType` is recorded when the caller already knows it (US-PPA-15 AC) - `undefined` when the trigger was never determined (e.g. `ANCHOR_UNRESOLVED`). Every call raises the DLQ-write alert (US-PPA-15 AC) - this is the one choke point every dead-letter path already funnels through. */
 export async function markWriteAheadFailed(
   id: string,
+  msgType: string,
   error: { code: string; description: string },
   isoMessageType?: IsoMessageType,
 ): Promise<void> {
-  await getPool().query('UPDATE write_ahead SET status = $1, error = $2, iso_message_type = $3, updated_at = now() WHERE id = $4', [
-    WriteAheadStatus.Failed,
-    JSON.stringify(error),
-    isoMessageType ?? null,
-    id,
-  ]);
+  await getPool().query(
+    'UPDATE write_ahead SET status = $1, error = $2, iso_message_type = $3, updated_at = now() WHERE id = $4 AND msg_type = $5',
+    [WriteAheadStatus.Failed, JSON.stringify(error), isoMessageType ?? null, id, msgType],
+  );
   recordDlqWrite(error.code);
 }
 
@@ -98,7 +108,7 @@ export async function writeAheadValidationFailure(rawEnvelope: unknown, failedCh
   await getPool().query(
     `INSERT INTO write_ahead (id, correlation_id, event_type, msg_type, envelope, status, error)
      VALUES ($1, $2, $3, $4, $5, $6, $7)
-     ON CONFLICT (id) DO NOTHING`,
+     ON CONFLICT (id, msg_type) DO NOTHING`,
     [
       id,
       correlationId,
@@ -121,17 +131,20 @@ async function getPendingEntries(): Promise<WriteAheadEntry[]> {
   return rows.map(rowToEntry);
 }
 
-/** US-PPA-15: looks up one entry by id, for the operator-replay route - `undefined` if it doesn't exist at all (the route distinguishes this from "exists but isn't failed"). */
-export async function getWriteAheadEntry(id: string): Promise<WriteAheadEntry | undefined> {
-  const { rows } = await getPool().query<EntryRow>(`SELECT ${SELECT_ENTRY_COLUMNS} FROM write_ahead WHERE id = $1`, [id]);
+/** US-PPA-15: looks up one entry by `{id, msgType}`, for the operator-replay route - `undefined` if it doesn't exist at all (the route distinguishes this from "exists but isn't failed"). */
+export async function getWriteAheadEntry(id: string, msgType: string): Promise<WriteAheadEntry | undefined> {
+  const { rows } = await getPool().query<EntryRow>(`SELECT ${SELECT_ENTRY_COLUMNS} FROM write_ahead WHERE id = $1 AND msg_type = $2`, [
+    id,
+    msgType,
+  ]);
   const row = rows[FIRST_ROW];
   return row === undefined ? undefined : rowToEntry(row);
 }
 
-async function incrementAttempts(id: string): Promise<number> {
+async function incrementAttempts(id: string, msgType: string): Promise<number> {
   const { rows } = await getPool().query<{ attempts: number }>(
-    'UPDATE write_ahead SET attempts = attempts + 1, updated_at = now() WHERE id = $1 RETURNING attempts',
-    [id],
+    'UPDATE write_ahead SET attempts = attempts + 1, updated_at = now() WHERE id = $1 AND msg_type = $2 RETURNING attempts',
+    [id, msgType],
   );
   return rows[FIRST_ROW]?.attempts ?? NO_ATTEMPTS;
 }
@@ -170,23 +183,37 @@ async function sweepOne(entry: WriteAheadEntry, reprocess: (envelope: EventEnvel
     failureMessage = err instanceof Error ? err.message : String(err);
   }
 
-  const statusAfter = (await getWriteAheadEntry(entry.id))?.status;
+  const statusAfter = (await getWriteAheadEntry(entry.id, entry.msgType))?.status;
   if (statusAfter === WriteAheadStatus.Completed) return 'resumed';
   // Already a genuine, specific dead-letter `processEnvelope` wrote itself (e.g. ANCHOR_UNRESOLVED) -
   // trust it as-is; don't touch attempts/budget or overwrite its more specific reason.
   if (failureMessage === undefined && statusAfter === WriteAheadStatus.Failed) return 'deadLettered';
+  // A clean return that left the entry `pending` because the PPA->TMS circuit breaker is open right
+  // now is not this entry's fault - `dispatch.service.ts`'s own contract is that breaker-open never
+  // dead-letters an otherwise-good message. Don't burn the sweep's own budget on it either.
+  if (failureMessage === undefined && statusAfter === WriteAheadStatus.Pending && isTmsCircuitOpen()) {
+    return 'stillPending';
+  }
 
   // Still not genuinely resolved - reprocess threw, or it returned cleanly but left the entry
-  // pending (e.g. the PPA->TMS circuit breaker was open) - count toward the retry budget either way.
-  const attempts = await incrementAttempts(entry.id);
+  // pending for some other reason - count toward the retry budget either way.
+  const attempts = await incrementAttempts(entry.id, entry.msgType);
   if (attempts < configuration.postgres.sweepMaxAttempts) return 'stillPending';
 
   const description =
     failureMessage === undefined
       ? `Auto-resume did not complete after ${attempts} attempts (entry left pending)`
       : `Auto-resume failed after ${attempts} attempts: ${failureMessage}`;
-  await markWriteAheadFailed(entry.id, { code: 'SWEEP_EXHAUSTED', description }, classifyTrigger(entry.envelope)?.isoMessageType);
-  loggerService.warn(`Write-ahead entry ${entry.id} exhausted its retry budget and was dead-lettered`, 'sweepPendingEntries');
+  await markWriteAheadFailed(
+    entry.id,
+    entry.msgType,
+    { code: 'SWEEP_EXHAUSTED', description },
+    classifyTrigger(entry.envelope)?.isoMessageType,
+  );
+  loggerService.warn(
+    `Write-ahead entry ${entry.id}/${entry.msgType} exhausted its retry budget and was dead-lettered`,
+    'sweepPendingEntries',
+  );
   return 'deadLettered';
 }
 
@@ -222,8 +249,12 @@ export async function sweepPendingEntries(reprocess: (envelope: EventEnvelope) =
  * whether `reprocess` threw - see `sweepOne`'s doc comment above for why
  * that inference is wrong (the same bug, fixed in both places together).
  */
-export async function replayWriteAhead(id: string, reprocess: (envelope: EventEnvelope) => Promise<void>): Promise<ReplayOutcome> {
-  const entry = await getWriteAheadEntry(id);
+export async function replayWriteAhead(
+  id: string,
+  msgType: string,
+  reprocess: (envelope: EventEnvelope) => Promise<void>,
+): Promise<ReplayOutcome> {
+  const entry = await getWriteAheadEntry(id, msgType);
   if (entry === undefined) return 'notFound';
   if (entry.status !== WriteAheadStatus.Failed) return 'notFailed';
 
@@ -234,23 +265,38 @@ export async function replayWriteAhead(id: string, reprocess: (envelope: EventEn
     failureMessage = err instanceof Error ? err.message : String(err);
   }
 
-  const statusAfter = (await getWriteAheadEntry(id))?.status;
+  const auditTarget = `${id}/${msgType}`;
+  const statusAfter = (await getWriteAheadEntry(id, msgType))?.status;
   if (statusAfter === WriteAheadStatus.Completed) {
-    await writeAuditLog('replay', id, 'resumed');
-    loggerService.log(`DLQ entry ${id} replayed successfully`, 'replayWriteAhead');
+    await writeAuditLog('replay', auditTarget, 'resumed');
+    loggerService.log(`DLQ entry ${auditTarget} replayed successfully`, 'replayWriteAhead');
     return 'resumed';
+  }
+
+  // A replay's entry always starts `Failed` (this function's own precondition above) - so unlike
+  // `sweepOne`'s `pending` entries, a breaker-open `dispatchToTms` call (which returns before
+  // touching the row at all) leaves this row exactly as it was: still `Failed`, not `Pending`. That
+  // makes it indistinguishable from "processEnvelope re-dead-lettered with a genuinely new, more
+  // specific reason" by status alone - so this checks the breaker directly rather than inferring
+  // from status. Reporting this as a generic `failed` (what the code below would otherwise do) isn't
+  // *wrong* - nothing about this entry actually gets corrupted - but it wrongly tells the operator
+  // "something is broken here" when the real answer is "TMS is down, try again shortly."
+  if (failureMessage === undefined && isTmsCircuitOpen()) {
+    await writeAuditLog('replay', auditTarget, 'deferred');
+    loggerService.warn(`DLQ entry ${auditTarget} replay deferred - PPA->TMS circuit breaker is open`, 'replayWriteAhead');
+    return 'deferred';
   }
 
   // Not resolved. If `processEnvelope` already re-dead-lettered it itself with its own specific
   // reason (returned cleanly, status is `failed`), that's more accurate than a generic one - leave
-  // it alone. Otherwise (it threw, or left the entry `pending` - e.g. circuit breaker open) write a
-  // fresh `REPLAY_FAILED` so this specific attempt has a real trail, rather than a silent no-op.
+  // it alone. Otherwise (it threw, or left the entry `pending` for some other reason) write a fresh
+  // `REPLAY_FAILED` so this specific attempt has a real trail, rather than a silent no-op.
   if (failureMessage !== undefined || statusAfter !== WriteAheadStatus.Failed) {
-    const description = failureMessage ?? 'Replay did not complete - entry left pending (e.g. PPA->TMS circuit breaker open)';
-    await markWriteAheadFailed(id, { code: 'REPLAY_FAILED', description }, entry.isoMessageType);
+    const description = failureMessage ?? 'Replay did not complete - entry left pending';
+    await markWriteAheadFailed(id, msgType, { code: 'REPLAY_FAILED', description }, entry.isoMessageType);
   }
-  await writeAuditLog('replay', id, 'failed', failureMessage === undefined ? undefined : { error: failureMessage });
-  loggerService.warn(`DLQ entry ${id} replay did not succeed`, 'replayWriteAhead');
+  await writeAuditLog('replay', auditTarget, 'failed', failureMessage === undefined ? undefined : { error: failureMessage });
+  loggerService.warn(`DLQ entry ${auditTarget} replay did not succeed`, 'replayWriteAhead');
   return 'failed';
 }
 

@@ -6,10 +6,11 @@
  * cross-cutting concern spanning stages this codebase hasn't built yet.
  *
  * A separate table from `write_ahead`, not a second row in it: `write_ahead`
- * is keyed by envelope id (one row per transaction leg's write-ahead
- * record), so it structurally can't hold a second, distinct row for a
- * replay of that same id. `target_id` is the `write_ahead.id` being
- * replayed - "the original entry" the AC's `replay-of` pointer refers to.
+ * is keyed by `{id, msgType}` (one row per acked envelope), so it
+ * structurally can't hold a second, distinct row for a replay of that same
+ * key. `target_id` is `${id}/${msgType}` (`write-ahead.service.ts`'s
+ * `replayWriteAhead`), matching the row being replayed - "the original
+ * entry" the AC's `replay-of` pointer refers to.
  */
 export const auditLogSchemaSql = `
 CREATE TABLE IF NOT EXISTS audit_log (

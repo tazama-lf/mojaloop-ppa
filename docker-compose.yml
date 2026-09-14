@@ -4,6 +4,7 @@ services:
     ports:
       - '${PORT:-3000}:${PORT:-3000}'
       - '${METRICS_PORT:-9464}:${METRICS_PORT:-9464}'
+      - '${OPERATOR_PORT:-3010}:${OPERATOR_PORT:-3010}'
     env_file:
       - .env
     environment:
@@ -12,6 +13,13 @@ services:
       MTLS_CERT_PATH: /home/app/certs/server.crt
       MTLS_KEY_PATH: /home/app/certs/server.key
       MTLS_CA_PATH: /home/app/certs/ca.crt
+      # US-PPA-15: operator-replay listener - its own trust domain, own cert set (same bind-mounted
+      # ./certs dir as above). Was missing entirely before this pass - the container would have
+      # booted the listener fine internally but nothing outside the container could reach it.
+      OPERATOR_HOST: 0.0.0.0
+      OPERATOR_MTLS_CERT_PATH: /home/app/certs/ppa-operator-server.crt
+      OPERATOR_MTLS_KEY_PATH: /home/app/certs/ppa-operator-server.key
+      OPERATOR_MTLS_CA_PATH: /home/app/certs/operator-client-ca.crt
       PG_HOST: postgres
       PG_PORT: 5432
       PG_USER: ppa

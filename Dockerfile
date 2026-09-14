@@ -30,6 +30,8 @@ COPY --from=builder /home/app/build ./build
 COPY package.json ./
 
 ENV NODE_ENV=production
-EXPOSE 3000
+# Ingress (US-PPA-01), Prometheus scrape (METRICS_PORT), operator-replay (OPERATOR_PORT, US-PPA-15) -
+# documentation only (EXPOSE doesn't publish anything itself), but was incomplete before this pass.
+EXPOSE 3000 9464 3010
 
 CMD ["build/index.js"]

@@ -80,3 +80,19 @@ export const dlqWriteCounter = new Counter({
 export const recordDlqWrite = (code: string): void => {
   dlqWriteCounter.inc({ code });
 };
+
+/**
+ * US-PPA-16 AC: "does not raise the same alert as a true dead-letter
+ * (failure). It raises a distinct informational alert" - a separate counter
+ * from `dlqWriteCounter` above, incremented from `parked-correlation.service.ts`
+ * whenever an in-progress leg is proactively parked ahead of its ValKey TTL.
+ */
+export const correlationParkedCounter = new Counter({
+  name: 'ppa_correlation_parked_total',
+  help: 'Count of in-progress correlation legs proactively parked to durable storage before their ValKey TTL expired (US-PPA-16) - informational, not a failure alert',
+  registers: [registry],
+});
+
+export const recordCorrelationParked = (): void => {
+  correlationParkedCounter.inc();
+};

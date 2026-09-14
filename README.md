@@ -34,9 +34,40 @@ identifier write-back US-PPA-11 depends on, and the pacs.002-is-terminal
 ValKey state clear (FSD §6.4.4). US-PPA-15 (Epic 10) is also done: a generic
 DLQ-write alert, `isoMessageType` on every dead-lettered row, and a real
 operator-triggered replay path — its own mTLS listener (`clients/operator.ts`,
-`POST /dlq/:id/replay`), its own `replay-of` audit trail, and a 90-day
+`POST /dlq/:id/:msgType/replay`), its own `replay-of` audit trail, and a 90-day
 retention purge. Building it surfaced and fixed a real pre-existing bug in
 the startup sweep too (see that story's own addendum below for what it was).
+US-PPA-16 is also done: an in-process ValKey TTL-expiry monitor that parks
+at-risk, in-progress legs to a new `parked_correlation` table ahead of
+expiry, a late-arrival lookup against that store for a pacs.002 trigger
+whose live correlation state has already lapsed, and — the real gap this
+story closed — `handlePacs002` now refuses to build/send a pacs.002 at all
+when identity resolves nowhere (live cache or parked store), dead-lettering
+instead of the blank-`OrgnlInstrId`/`OrgnlEndToEndId` send it used to do
+(R-04's "never synthesize" prohibition). US-PPA-17 completes the picture:
+that same identity-unresolved case now holds and bounded-retries before
+giving up (reusing the PPA→TMS retry budget), and a fulfil that arrived
+before its prepare and got held is automatically reconciled — replayed,
+no operator action needed — the moment the late prepare's own pacs.008
+send succeeds.
+
+**A real data-integrity bug found and fixed in review, after US-PPA-17
+first shipped:** `write_ahead` was keyed on envelope `id` alone, but every
+event type's request and callback share that same `id` — so whichever leg
+landed second silently overwrote the first leg's `envelope` while leaving
+its `status`/`error` untouched, a genuinely corrupted record (not just a
+display issue — a replay could reprocess the wrong envelope, and a crash
+before either leg finished could lose the first leg's content outright).
+Fixed by keying `write_ahead` on `(id, msgType)` instead — every acked
+event now gets its own row, matching US-PPA-04's own `{id}:{isoMessageType}`
+idempotency-key precedent. This also let the entire US-PPA-17 held-fulfil
+workaround (a synthetic parking row) be deleted outright, since a
+dead-lettered fulfil now already lives at its own untouchable row — and
+closed a smaller crash-durability gap in the reconciliation path as a
+structural side effect, not a separate patch. See that story's own
+addendum below for the full trace. The operator-replay API changed shape
+as a result: `POST /dlq/:id/:msgType/replay`, not `POST /dlq/:id/replay`.
+
 See [Todos](#todos) for the exact per-story breakdown, including what's
 intentionally deferred and why.
 
@@ -75,11 +106,13 @@ src/
 │   ├── cache.ts             # ValKey: reachability probe, correlation merge, quote-id-map, state clear
 │   ├── tms.ts                # US-PPA-13: one PPA->TMS POST attempt (mTLS via undici Agent), real network - istanbul-ignored, injectable for tests
 │   ├── metrics-server.ts    # Prometheus scrape endpoint - separate listener, no mTLS
-│   └── operator.ts          # US-PPA-15: operator-replay listener - separate mTLS listener, own operator CA, POST /dlq/:id/replay
+│   └── operator.ts          # US-PPA-15: operator-replay listener - separate mTLS listener, own operator CA, POST /dlq/:id/:msgType/replay
 ├── services/
 │   ├── health.service.ts          # Liveness/readiness logic
 │   ├── write-ahead.service.ts     # Persist, resolve, dead-letter, startup sweep, US-PPA-15's replay + DLQ purge scheduler
 │   ├── audit-log.service.ts       # US-PPA-15's replay-of audit trail
+│   ├── parked-correlation.service.ts # US-PPA-16: park/get/delete a leg's TransactionState snapshot (parked_correlation table)
+│   ├── correlation-park.service.ts   # US-PPA-16: ValKey TTL-expiry scan + park scheduler, on top of parked-correlation.service.ts
 │   ├── classification.service.ts  # Trigger + cacheable-content classification, anchor extraction (US-PPA-05)
 │   ├── correlation.service.ts     # Anchor resolution (incl. quote-id-map lookup) + cache-merge orchestration (US-PPA-05/06)
 │   ├── idempotency.service.ts     # US-PPA-04's atomic check-and-set, claimed/released around the real send (US-PPA-13)
@@ -90,12 +123,14 @@ src/
 │   ├── validation.service.ts      # US-PPA-12: local validation against pinned Tazama ajv schemas + pacs.008 field-completeness check
 │   ├── auth.service.ts            # US-PPA-13: real bearer-token fetch against auth-service (POST /v1/auth/login), cached + proactively refreshed
 │   ├── circuit-breaker.service.ts # US-PPA-13: PPA->TMS circuit breaker state machine (closed/open/half-open)
+│   ├── backoff.ts                 # Shared exponential-backoff-with-jitter formula (US-PPA-13's dispatch retry + US-PPA-17's hold-and-retry)
 │   ├── dispatch.service.ts        # US-PPA-13: claim + retry/backoff/jitter + breaker + success/failure side effects
 │   └── pipeline.service.ts        # Composes US-PPA-05/06/07/08/09/10/11/12/13 into one real post-ack stage
 ├── interfaces/               # Shared TypeScript types, one file per domain
 └── schemas/
     ├── tms/                   # Pinned Tazama ajv schemas (US-PPA-12), vendored verbatim from tms-service
     ├── ingress-examples.ts    # Real FSD §7 corridor-capture envelopes - feeds both Swagger examples and the Postman collection
+    ├── operator-routes.ts     # US-PPA-15/17: the operator-replay route's Fastify schema (params validation + response shapes) - not Swagger-exposed, see "API Documentation & Testing Tools"
     └── ...                    # JSON Schema (envelope) + OpenAPI route schemas + DDL
 
 postman/                       # Postman collection + its generator script (see "API Documentation & Testing Tools" below)
@@ -211,9 +246,21 @@ first use. Copy `.env.template` to `.env` and adjust for local development.
 | `PG_SSL`                                      | `false`                              | Enable TLS to Postgres                                                                             |
 | `PG_POOL_MAX`                                 | `10`                                 | Connection pool size                                                                               |
 | `WRITE_AHEAD_MAX_ATTEMPTS`                    | `3`                                  | Startup sweep's auto-resume budget before dead-lettering                                           |
-| `CACHE_HOST`/`PORT`/`PASSWORD`/`DB`           | `localhost`/`6379`/-/`0`             | ValKey (reachability probe only, so far)                                                           |
+| `CACHE_HOST`/`PORT`/`PASSWORD`/`DB`           | `localhost`/`6379`/-/`0`             | ValKey — correlation cache (US-PPA-05/06)                                                          |
 | `CACHE_CORRELATION_TTL_SECONDS`               | `300`                                | Correlation-state TTL (static default, not the FSD's real formula — see below)                     |
+| `CACHE_PARK_THRESHOLD_SECONDS`                | `30`                                 | US-PPA-16: park an in-progress leg when its ValKey TTL drops to/below this many seconds             |
+| `CACHE_PARK_SCAN_INTERVAL_MS`                 | `10000`                              | US-PPA-16: how often the TTL-expiry monitor scans for at-risk legs                                  |
 | `METRICS_HOST`/`METRICS_PORT`                 | `0.0.0.0`/`9464`                     | Prometheus scrape endpoint — separate listener, no mTLS                                            |
+| `TMS_BASE_URL`                                | `https://localhost:9443`             | US-PPA-13: Tazama TMS base URL PPA dispatches assembled messages to                                 |
+| `TMS_MTLS_CERT_PATH`/`_KEY_PATH`/`_CA_PATH`   | `certs/ppa-client.{crt,key}`/`certs/tms-server-ca.crt` | PPA's own *outbound* mTLS identity when calling TMS — a distinct trust domain from `MTLS_*` above (that's PPA's inbound server identity) |
+| `TMS_TIMEOUT_MS`                              | `5000`                               | Per-attempt request timeout                                                                        |
+| `TMS_RETRY_MAX_ATTEMPTS`/`_BASE_DELAY_MS`     | `3`/`1000`                           | PPA→TMS send retry/backoff — placeholder numbers pending FSD Open Item #1/R-31                      |
+| `TMS_BREAKER_FAILURE_THRESHOLD`/`_RESET_INTERVAL_MS` | `5`/`30000`                   | PPA→TMS circuit breaker trip threshold / half-open re-probe interval                                |
+| `TMS_AUTH_LOGIN_URL`/`_USERNAME`/`_PASSWORD`  | -                                     | auth-service login (FSD §6.6) — PPA's real bearer-token chain, not talking to Keycloak directly     |
+| `TMS_AUTH_FALLBACK_TTL_MS`                    | `300000`                             | Defensive-only fallback if the issued token's own `exp` claim can't be decoded                      |
+| `OPERATOR_HOST`/`OPERATOR_PORT`               | `0.0.0.0`/`3010`                     | US-PPA-15: operator-replay listener bind address — separate mTLS trust domain from both `MTLS_*` and `TMS_MTLS_*` |
+| `OPERATOR_MTLS_CERT_PATH`/`_KEY_PATH`/`_CA_PATH` | `certs/ppa-operator-server.{crt,key}`/`certs/operator-client-ca.crt` | Operator listener's own server identity + client-cert allow-list CA        |
+| `DLQ_RETENTION_DAYS`/`DLQ_PURGE_INTERVAL_MS`  | `90`/`86400000`                      | US-PPA-15 AC's 90-day DLQ retention — also governs `parked_correlation`'s retention (US-PPA-16), one policy for both |
 
 ## Local Development
 
@@ -250,14 +297,28 @@ FSD §7 corridor capture (DRPP-GP-01) verbatim, the same fixtures
 `translation.service.test.ts` verifies field-by-field. Source of truth:
 `src/schemas/ingress-examples.ts`.
 
+**Operator-replay route schema:** `POST /dlq/:id/:msgType/replay`
+(`clients/operator.ts`) carries a full Fastify route schema
+(`src/schemas/operator-routes.ts`) — real `params` validation, plus every
+response shape (`200`/`404`/`409`/`503`) documented in code. This listener
+is *not* on Swagger UI: it's mTLS-only with no `DOCS_INSECURE_HTTP` escape
+hatch (operators, not external integrators, are the audience), so a
+browsable page isn't the right fit the way it is for the MLA-facing ingress
+API — the schema file itself is the reference.
+
 **Postman collection:** `postman/cch-ppa.postman_collection.json` — import
-directly into Postman. Covers PPA's own health/ingress endpoints plus the
-local Tazama test stack (`../deploy`, US-PPA-13): a login request that
+directly into Postman. Three groups: PPA's own health/ingress endpoints;
+the local Tazama test stack (`../deploy`, US-PPA-13) — a login request that
 auto-captures the returned token into a collection variable
 (`{{tazamaToken}}`), and a sample `POST /v1/evaluate/iso20022/pacs.002.001.12`
-that reuses it. Set `tazamaUsername`/`tazamaPassword` (collection variables)
-to a real local-stack user before running Login. Regenerate after changing
-`ingress-examples.ts`:
+that reuses it; and the operator-replay endpoint (`{{operatorBaseUrl}}`,
+`{{dlqReplayId}}`/`{{dlqReplayMsgType}}` collection variables) — note its
+own item description: mTLS means Postman needs a client certificate
+configured in **Settings → Certificates** for that host, since certs aren't
+portable via a collection export (`npm run curl:operator:replay` works
+without that setup). Set `tazamaUsername`/`tazamaPassword` (collection
+variables) to a real local-stack user before running Login. Regenerate
+after changing `ingress-examples.ts` or the operator route:
 
 ```bash
 npm run postman:generate
@@ -272,6 +333,13 @@ can never silently drift from what Swagger shows or what the tests verify.
 write-ahead/DLQ store), and `valkey`. Certs are bind-mounted from `./certs`
 read-only, never baked into the image — `Dockerfile`'s final stage only
 copies `build/` and `node_modules`, and `.dockerignore` excludes `certs/`.
+Three ports are published: `PORT` (ingress, default 3000), `METRICS_PORT`
+(Prometheus, default 9464), and `OPERATOR_PORT` (US-PPA-15 operator-replay,
+default 3010) — found missing entirely during this pass (the container
+booted the operator listener fine internally, but nothing outside the
+container could reach it) and fixed alongside its `OPERATOR_MTLS_*` env
+vars, same bind-mounted `./certs` directory the ingress listener already
+uses.
 
 ```bash
 docker compose up --build -d
@@ -333,7 +401,7 @@ push.
 
 - [x] Implement the step-1 reachability check ahead of any other processing (write-ahead store only — see 🚩 below)
 - [x] Implement the atomic write-ahead persist and the durable-ack gate before returning 200
-- [x] Implement the write-ahead entry's lifecycle (`resolveWriteAhead`/`markWriteAheadFailed` — clear on success, mark failed on dead-letter). Not yet called by anything: no pipeline exists to reach step 9 or dead-letter from.
+- [x] Implement the write-ahead entry's lifecycle (`resolveWriteAhead`/`markWriteAheadFailed` — clear on success, mark failed on dead-letter). At the time this story landed, nothing called these yet (no pipeline existed to reach step 9 or dead-letter from); Epic 7 (US-PPA-05 through US-PPA-17) now calls both from every real terminal outcome in `pipeline.service.ts`.
 - [x] Write tests (Jest) covering: reachable, unreachable, a write failure after a successful reachability check (`__tests__/router.test.ts`, `__tests__/write-ahead.service.test.ts`) — against `pg-mem`, not a real Postgres
 - [x] Write-ahead store technology confirmed: **PostgreSQL** (FSD §4.7's hosting-location decision has landed). Schema in `src/schemas/write-ahead.ts`; sizing against peak TPS (125) not yet load-tested.
 - [x] Step-1 gate now also checks ValKey reachability (`src/clients/cache.ts`, ioredis) — 503 if either it or the write-ahead store is unreachable. `/health/ready` still deliberately excludes ValKey, per the FSD's shared-dependency reasoning.
@@ -364,7 +432,7 @@ operator-gated).
 - [x] Add an `attempts` column (idempotent `ALTER TABLE ... ADD COLUMN IF NOT EXISTS`) to track the budget
 - [x] Write tests (Jest) covering: nothing pending, resume-and-resolve on success, increment-and-stay-pending under budget, dead-letter-with-`SWEEP_EXHAUSTED` on exhaustion
 - [x] Real-Postgres smoke test: seeded real leftover `pending` rows from an earlier session, restarted the `ppa` container three times, watched `attempts` climb 1→2→3 and the entries land in `failed` with a clear error, confirmed a 4th restart touches nothing further
-- [ ] 🚩 DEFERRED: `reprocess` is currently a stub that always fails (`"Epic 7 processing pipeline is not implemented yet"`) — Epic 7's actual validate/dedupe/correlate/translate/send-to-TMS pipeline doesn't exist in this repo yet, so every entry currently converges to the DLQ after 3 restarts rather than actually resuming. The mechanism is correct and tested; the real hook-up happens when Epic 7 lands.
+- [x] RESOLVED (Epic 7, US-PPA-05 through US-PPA-17): `reprocess` is now the real `processEnvelope` (`index.ts`'s `sweepPendingEntries(processEnvelope)`), not a stub — a crash-orphaned `pending` entry genuinely resumes through the full validate/correlate/translate/send-to-TMS pipeline on restart, not just converging to the DLQ after 3 attempts. The sweep's own success/failure inference was itself found and fixed mid-way (see US-PPA-15's addendum below) once this real pipeline existed to expose the bug.
 
 ### US-PPA-03 — Validate the Incoming Envelope
 
@@ -437,7 +505,7 @@ TRANSFER was never at risk since it never reads `body` for its anchor. QUOTE/FXQ
 - [x] Resolve the correlation anchor per event type — `extractDirectAnchor` (pure, direct-field cases) + `resolveAnchor` (`src/services/correlation.service.ts`, adds the id-map lookup + bounded retry for QUOTE and FXTRANSFER callbacks)
 - [x] Wire the unconditional cache write — `correlateEvent` orchestrates resolve-anchor → establish id-map (QUOTE/FXTRANSFER request legs only) → merge, for every event regardless of trigger status
 - [x] Write tests (Jest) covering every classification-table row, the anchor-resolution table (including both callbacks' race-then-resolve and exhausted-retry paths), and end-to-end `correlateEvent` for both QUOTE and FXTRANSFER — several seeded with the real DRPP transferId, not synthetic values
-- [x] WIRED: `correlateEvent` is called from `pipeline.service.ts`'s `processEnvelope` — see the Architecture section's "Pipeline wiring" note. Routing to a trigger's translation story (US-PPA-08/09/10/11) still has nothing to route to (Epic 7), so a genuine trigger is left `pending` past this point, not silently dropped.
+- [x] WIRED: `correlateEvent` is called from `pipeline.service.ts`'s `processEnvelope` — see the Architecture section's "Pipeline wiring" note. Routing to a trigger's translation story (US-PPA-08/09/10/11) was the Epic 7 wall at the time this story landed; that wall is gone now (Epic 7 is fully built), so a genuine trigger routes all the way through translation/validation/dispatch, not left `pending`.
 - [ ] 🚩 LIKELY UNREACHABLE IN PRACTICE: "unclassifiable combination" dead-lettering — ajv's ingress schema already constrains `eventType`/`msgType` to their enum values, so every combination reaching this step is already one of the 8 known pairs. Not implemented as a separate path for this reason; flagging honestly rather than pretending it's needed.
 
 ### US-PPA-06 — Accumulate Cacheable Data into the Correlation Cache
@@ -573,7 +641,7 @@ Two design decisions confirmed before starting:
 
 - [x] Added `iso_message_type` (nullable) to `write_ahead`'s schema, recorded by `markWriteAheadFailed` whenever the caller knows it - every real dead-letter call site now passes it (`pipeline.service.ts`'s `ANCHOR_UNRESOLVED`/`LOCAL_VALIDATION_FAILED`, `dispatch.service.ts`'s `TMS_CLIENT_ERROR`/`TMS_DELIVERY_FAILED`, the sweep's `SWEEP_EXHAUSTED` - all derived via `classifyTrigger`, which only needs `{eventType, msgType}`, both always present even when the anchor itself never resolved)
 - [x] Added `ppa_dlq_write_total` (labeled by error `code`), incremented from inside `markWriteAheadFailed` itself and from `writeAheadValidationFailure`'s own insert path - the two choke points every dead-letter write already funnels through, so this is two call sites total, not N
-- [x] New separate mTLS listener (`clients/operator.ts`, mirrors `metrics-server.ts`'s pattern) exposing `POST /dlq/:id/replay`, gated by a dedicated `OPERATOR_MTLS_*` operator CA - own port (`OPERATOR_PORT`, default 3010), own dev cert set generated the same way as the ingress one (`certs/ppa-operator-server.*`, `certs/operator-client.*`, `certs/operator-client-ca.crt`); `npm run curl:operator:replay` to smoke-test it manually
+- [x] New separate mTLS listener (`clients/operator.ts`, mirrors `metrics-server.ts`'s pattern) exposing `POST /dlq/:id/:msgType/replay`, gated by a dedicated `OPERATOR_MTLS_*` operator CA - own port (`OPERATOR_PORT`, default 3010), own dev cert set generated the same way as the ingress one (`certs/ppa-operator-server.*`, `certs/operator-client.*`, `certs/operator-client-ca.crt`); `npm run curl:operator:replay` to smoke-test it manually
 - [x] `replayWriteAhead` (`write-ahead.service.ts`): looks up the entry, refuses (`notFailed`/`notFound`) unless it's a genuine `failed` DLQ entry, re-injects through the same `processEnvelope` the sweep and live ingress already share, writes its own `replay-of` audit entry either way
 - [x] `replay-of` audit trail - went with the small dedicated `audit_log` table as planned (`schemas/audit-log.ts`, `audit-log.service.ts`) - `target_id` is the `write_ahead.id` being replayed, `outcome` is `resumed`/`failed`, `detail` carries the failure message when there is one. Deliberately not the full FSD §10.4 shape (isoMessageType, retry count, degraded flag, DLQ reference) - that's a separate, cross-cutting concern this table doesn't attempt
 - [x] 90-day retention/purge - went with the in-process interval timer as planned (`startDlqPurgeScheduler`/`stopDlqPurgeScheduler`, wired into `index.ts`'s boot/shutdown), configurable via `DLQ_RETENTION_DAYS`/`DLQ_PURGE_INTERVAL_MS`. `purgeExpiredDlqEntries` itself only ever removes `failed` rows past the retention window - `pending`/`completed` entries are never purged regardless of age
@@ -592,6 +660,44 @@ Caught it building this story: replaying a genuinely unresolvable entry came bac
 - [x] Updated the sweep's existing "resumes and resolves" test - its trivial reprocess double now resolves the entry itself, matching what real `processEnvelope` does on every real success path
 - [x] Added tests for the two new distinctions this fix makes possible: a clean-return-but-already-self-dead-lettered outcome (trusted as-is, doesn't touch attempts) and a clean-return-but-still-pending outcome (counts toward the retry budget, same as a thrown exception)
 - [x] VERIFIED LIVE, at the code level (not just curl): ran PPA's actual built `getBearerToken()`/`postToTms()` - zero injected fakes - against the live local stack. Got a real token, sent a real pacs.002, got back the exact same classified `server-error` (500, `relation "pacs008" does not exist`) as the curl tests - confirms the production code path behaves identically to what curl already proved, not just the wire protocol in isolation
+
+### US-PPA-16 — Park Correlation State Before ValKey TTL Expiry
+
+A real gap confirmed before starting: today, a pacs.002 trigger with no cached `pacs008SentIds` (either the pacs.008 leg never sent, or its ValKey entry simply expired) still gets built and sent to TMS with blank `OrgnlInstrId`/`OrgnlEndToEndId` (`resolveOriginalIds` logs a warning and returns `''`/`''` rather than refusing) - directly against this story's own AC ("not forwarded to TMS without identity resolution") and R-04's "never synthesize a pacs.002" prohibition. Confirmed with you before touching it: `handlePacs002` now refuses to send when no identity is resolvable anywhere (live cache or parked store), dead-lettering instead - tightening already-shipped US-PPA-11/13 behaviour, not just adding new code. This also dead-letters the genuine early-race case (fulfil arrives before the prepare's pacs.008 has even been sent yet) the same way, since nothing in this story alone can tell that apart from "never coming" - that distinction is exactly what US-PPA-17's bounded hold-and-retry is for.
+
+- [x] Implemented TTL-expiry monitoring - `clients/cache.ts`'s `scanAtRiskCorrelations`: a `SCAN`-based sweep (`MATCH correlation:*`, cursored, never `KEYS`) finding legs within a configurable TTL threshold (`CACHE_PARK_THRESHOLD_SECONDS`, default 30s) that are "in-progress" per the AC - `pacs008SentIds` is set (a completed leg's key is already gone; `dispatchToTms` deletes it on pacs.002 success, so a live key with that field set IS exactly "pacs.008 sent, pacs.002 not yet")
+- [x] Implemented the park-before-expiry write - `parked_correlation` (`schemas/parked-correlation.ts`), a new dedicated table keyed by anchor/`transferId` (direct lookup, per the story's own Assumption), holding the full `TransactionState` snapshot as JSONB - not a second use of `write_ahead`, which is shaped for one `EventEnvelope` per row, not a correlation-leg snapshot (same reasoning as US-PPA-15's `audit_log` getting its own table). `parked-correlation.service.ts`'s `parkCorrelationState` is an idempotent upsert; `correlation-park.service.ts`'s `parkAtRiskCorrelations` (an in-process interval scheduler, `CACHE_PARK_SCAN_INTERVAL_MS` default 10s, same operational-choice reasoning as US-PPA-15's DLQ purge timer) checks `getParkedCorrelation` first so an already-parked leg isn't re-written or re-alerted on every scan cycle
+- [x] Raised the AC's distinct informational alert on park - `ppa_correlation_parked_total` (new Prometheus counter, `metrics.service.ts`), separate from `ppa_dlq_write_total` (US-PPA-15) - parking is explicitly not a failure (AC: "does not raise the same alert as a true dead-letter")
+- [x] Implemented the late-arrival lookup - `pipeline.service.ts`'s `resolveTransferState`: `handlePacs002` checks `parked_correlation` by anchor whenever the live (possibly freshly-recreated-by-`HSETNX`) cache state has no `pacs008SentIds`, before giving up
+- [x] Implemented the "never synthesize" refusal (R-04) - if identity resolves nowhere (live cache or parked store), `handlePacs002` dead-letters (`markWriteAheadFailed`, new `IDENTITY_UNRESOLVED` code) and never calls `buildPacs002`/`dispatchToTms` at all - this also covers the "error callback, no cached transaction" case (R-33) for free, since `classifyTrigger` collapses both the fulfil and error-callback onto the same TRANSFER+callback trigger already
+- [x] Cleaned up a resolved leg's parked entry alongside the existing ValKey `clearState` call on a successful pacs.002 send (`dispatch.service.ts`'s new `deleteParkedCorrelation` call) - a no-op if nothing was ever parked, so a completed leg doesn't linger in `parked_correlation` until the 90-day purge
+- [x] Write tests (Jest) covering: `scanAtRiskCorrelations`'s TTL-threshold and in-progress filtering (`cache.service.test.ts`), `parked-correlation.service.ts`'s park/get/delete/idempotency/alert-counter behaviour and `correlation-park.service.ts`'s scan-and-park/no-double-park/nothing-at-risk cases (their own dedicated test files), and `pipeline.service.test.ts`'s late-arrival-resolved-from-parked-store, identity-unresolved-anywhere (R-04), and error-callback-no-cached-transaction (R-33) cases
+- [x] Updated `pipeline.service.test.ts`'s existing cross-border TRANSFER-callback test to seed a real `pacs008SentIds` mapping (via `mergeState`) rather than relying on the old blank-identifiers fallback the test used to exercise - that fallback path is exactly what this story's R-04 refusal removes from the live pipeline
+- [ ] 🚩 OUT OF SCOPE per the story's own Assumptions: the FSD's Open Item #9 residual case (PPA itself down long enough that it never got to park anything) needs separate handling confirmed with Paysys, not attempted here
+
+### US-PPA-17 — Handle Out-of-Order Arrival (Fulfil Before Prepare)
+
+A real gap found while designing this, confirmed with you before implementing: every event type's request and callback share the exact same envelope `id` (confirmed empirically in `ingress-examples.ts` - e.g. TRANSFER's prepare and fulfil both carry the transferId as `id`), and `write_ahead` was keyed by `id` alone, upserting on conflict (`ON CONFLICT (id) DO UPDATE SET envelope = ...`). So a fulfil dead-lettered as "no prepare yet" under that shared id would have its envelope silently overwritten the moment the late prepare durably records itself under that same id - the AC's "retrieve the parked fulfil from the DLQ" can't work against the shared row as written. Originally worked around with a synthetic held-fulfil id; **superseded by the root-cause fix below** (found during your own review of this story) before this was committed - see that addendum for the final shape.
+
+- [x] Implemented the bounded hold-and-retry - `pipeline.service.ts`'s `resolveTransferStateWithHold`: on a pacs.002 trigger with no identity resolvable yet (US-PPA-16's `resolveTransferState`), re-checks the live cache fresh after each backoff instead of dead-lettering on the first miss. Reuses `configuration.tms.retry`'s numbers verbatim - "the existing retry budget (§6.7), not a separate mechanism" (AC) - rather than a second set of attempt/backoff constants; the exponential-backoff-with-jitter formula itself was extracted from `dispatch.service.ts` into a shared `backoff.ts` so both stories' retries stay in sync by construction, not by copy
+- [x] Implemented the hold-exhausted dead-letter - `markWriteAheadFailed` on the fulfil's own `{id, msgType: 'callback'}` row (`IDENTITY_UNRESOLVED`) - now genuinely its own row, immune to the prepare's writes, see the addendum below
+- [x] Implemented the late-prepare reconciliation - `pipeline.service.ts`'s `handlePacs008` now calls `reconcileHeldFulfil` after its own dispatch attempt: if the callback's own row is `failed` for this transferId and the prepare's own pacs.008 send genuinely succeeded (checked via the live cache's `pacs008SentIds`, not inferred from `dispatchToTms` returning without throwing - the same "don't trust throw/no-throw" fix as US-PPA-15's sweep/replay bug), the fulfil is replayed through `processEnvelope` again automatically - no operator action or restart needed
+- [x] `processEnvelope` gained an optional `ProcessEnvelopeDeps` (`sleepFn`) parameter, threaded through every translation handler, purely so tests never wait through a real bounded hold - existing callers (`router.ts`, the startup sweep, operator replay) are unaffected, since the parameter defaults
+- [x] Write tests (Jest) covering: the bounded hold resolving mid-window once a concurrent prepare merges `pacs008SentIds` into the live cache, hold-exhausted dead-letter, and a full real-fixture (FSD §7 corridor capture) simulated race - fulfil processed first (dead-lettered under its own row), prepare processed second (validates, dispatches, and automatically reconciles the fulfil, which itself then dispatches) - confirming both legs end up independently `completed`
+- [ ] 🚩 NOT ATTEMPTED per the story's own note: re-deriving §6.4.8/§9.4/§9.6's out-of-order rationale to the audit-topic architecture and confirming its partition key (R-29) - an FSD/story-doc fix, not a code change this pass makes
+
+#### Addendum — A Real Data-Integrity Bug Found in Review: `write_ahead` Keyed by `id` Alone Let Request and Callback Silently Overwrite Each Other
+
+While reviewing this story with you, `heldFulfilId`'s own doc comment turned out to be describing a bug bigger than the one story it was built to work around: **every** event type's request and callback share the same envelope `id` (confirmed against real fixtures - QUOTE, FXQUOTE, TRANSFER, FXTRANSFER all do this), and `write_ahead` keyed on `id` alone meant whichever leg's `writeAhead()` call landed second silently overwrote the first leg's `envelope` column - while `status`/`error` stayed whatever the first leg had already written. Traced through concretely: if a prepare's own processing is still in flight when its callback's `writeAhead()` lands (a real race, seconds apart, not a contrived one - the same class of race this story already treats as expected traffic), and the prepare then fails, the row ends up holding the *callback's* envelope with the *prepare's* error - a genuinely corrupted record. Two concrete consequences, not just a documentation nit: an operator replay of that "failed" entry silently reprocesses the wrong envelope, and a crash before either leg finishes loses the first leg's content entirely (the startup sweep resumes whatever envelope was written last).
+
+**Fix:** `write_ahead`'s primary key is now the composite `(id, msg_type)`, not `id` alone - every acked event gets its own row, matching the precedent US-PPA-04's own `{id}:{isoMessageType}` idempotency key already set for the identical reason. This is a breaking schema change for any pre-existing local/dev database (drop and let it recreate - this codebase has never shipped against a real one).
+
+- [x] Changed `write_ahead`'s `PRIMARY KEY` to `(id, msg_type)` (`schemas/write-ahead.ts`)
+- [x] Threaded `msgType` through every write-ahead function that addresses a row: `writeAhead` (conflict target), `resolveWriteAhead`, `markWriteAheadFailed`, `getWriteAheadEntry`, `sweepOne`/`incrementAttempts`, `replayWriteAhead` - and every call site across `pipeline.service.ts`, `dispatch.service.ts`, `discrimination.service.ts` (`discriminateTransfer` gained the same parameter)
+- [x] **Deleted the entire held-fulfil workaround** (`heldFulfilId`/`parkHeldFulfil`/`getHeldFulfil`/`deleteHeldFulfil`) - no longer needed, since a dead-lettered fulfil now already lives at its own `{id, 'callback'}` row that nothing else can touch. `reconcileHeldFulfil` now looks that row up directly (`getWriteAheadEntry(anchor, 'callback')`) instead of a synthetic id
+- [x] This also closed a second, smaller gap found in the same review pass: the old `reconcileHeldFulfil` deleted the held row *before* reprocessing it, leaving a crash window where the fulfil's content existed nowhere durably. With no separate held row to delete, that window doesn't exist any more either - `processEnvelope` settles the fulfil's own row directly
+- [x] Operator-replay API is now `POST /dlq/:id/:msgType/replay` (was `POST /dlq/:id/replay`) - `id` alone no longer identifies a unique row. Confirmed with you before implementing, since this changes an external-facing contract
+- [x] Updated every affected test (`write-ahead.service.test.ts`, `operator.test.ts`, `dispatch.service.test.ts`, `discrimination.service.test.ts`, `pipeline.service.test.ts`) and added new coverage specifically for the fix: the callback leg gets its own row independent of the request leg's writes, `getWriteAheadEntry`/replay distinguish the two rows for the same id, and an operator replaying one leg never touches the other's row
 
 ## Scripts
 

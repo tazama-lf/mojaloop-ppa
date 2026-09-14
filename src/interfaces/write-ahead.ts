@@ -33,10 +33,10 @@ export interface WriteAheadStore {
   isReachable: () => Promise<boolean>;
   /** Atomic insert on receipt, before the MLA ack (US-PPA-02 AC #2/#3). */
   write: (envelope: EventEnvelope) => Promise<void>;
-  /** Clears/marks-complete on reaching pipeline step 9 successfully. */
-  resolve: (id: string) => Promise<void>;
+  /** Clears/marks-complete on reaching pipeline step 9 successfully. `msgType` disambiguates the row - `id` alone is not unique, see `schemas/write-ahead.ts`'s doc comment. */
+  resolve: (id: string, msgType: string) => Promise<void>;
   /** Marks failed and leaves the entry as a DLQ entry on dead-letter. `isoMessageType` is recorded when the caller knows it (US-PPA-15 AC). */
-  markFailed: (id: string, error: { code: string; description: string }, isoMessageType?: IsoMessageType) => Promise<void>;
+  markFailed: (id: string, msgType: string, error: { code: string; description: string }, isoMessageType?: IsoMessageType) => Promise<void>;
 }
 
 /**
@@ -44,9 +44,12 @@ export interface WriteAheadStore {
  * handler to map to distinct HTTP statuses: `notFound` (no such entry) and
  * `notFailed` (exists, but isn't a DLQ entry - replaying a `pending` entry
  * would race the startup sweep, replaying a `completed` one makes no sense)
- * are both refusals, not failures of the replay attempt itself.
+ * are both refusals, not failures of the replay attempt itself. `deferred`
+ * (found in this session's circuit-breaker-open fix) is also not a failure -
+ * the entry was left `pending`, not re-dead-lettered, because the PPA->TMS
+ * circuit breaker was open, not because anything about the entry is wrong.
  */
-export type ReplayOutcome = 'resumed' | 'failed' | 'notFound' | 'notFailed';
+export type ReplayOutcome = 'resumed' | 'failed' | 'notFound' | 'notFailed' | 'deferred';
 
 /**
  * Startup sweep result (US-PPA-02 addendum): a crash-orphaned `pending`

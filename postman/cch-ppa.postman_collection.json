@@ -28,6 +28,18 @@
     {
       "key": "tazamaToken",
       "value": ""
+    },
+    {
+      "key": "operatorBaseUrl",
+      "value": "https://localhost:3010"
+    },
+    {
+      "key": "dlqReplayId",
+      "value": "REPLACE_WITH_ID"
+    },
+    {
+      "key": "dlqReplayMsgType",
+      "value": "request"
     }
   ],
   "item": [
@@ -332,7 +344,7 @@
             ],
             "body": {
               "mode": "raw",
-              "raw": "{\n  \"TxTp\": \"pacs.002.001.12\",\n  \"FIToFIPmtSts\": {\n    \"GrpHdr\": {\n      \"MsgId\": \"postman-sample\",\n      \"CreDtTm\": \"2026-09-13T10:18:27.287Z\"\n    },\n    \"TxInfAndSts\": {\n      \"OrgnlInstrId\": \"i\",\n      \"OrgnlEndToEndId\": \"e\",\n      \"TxSts\": \"ACSC\",\n      \"ChrgsInf\": [],\n      \"AccptncDtTm\": \"2026-09-13T10:18:27.294Z\",\n      \"InstgAgt\": {\n        \"FinInstnId\": {\n          \"ClrSysMmbId\": {\n            \"MmbId\": \"fsp\"\n          }\n        }\n      },\n      \"InstdAgt\": {\n        \"FinInstnId\": {\n          \"ClrSysMmbId\": {\n            \"MmbId\": \"fsp\"\n          }\n        }\n      }\n    }\n  }\n}"
+              "raw": "{\n  \"TxTp\": \"pacs.002.001.12\",\n  \"FIToFIPmtSts\": {\n    \"GrpHdr\": {\n      \"MsgId\": \"postman-sample\",\n      \"CreDtTm\": \"2026-09-14T13:09:29.125Z\"\n    },\n    \"TxInfAndSts\": {\n      \"OrgnlInstrId\": \"i\",\n      \"OrgnlEndToEndId\": \"e\",\n      \"TxSts\": \"ACSC\",\n      \"ChrgsInf\": [],\n      \"AccptncDtTm\": \"2026-09-14T13:09:29.142Z\",\n      \"InstgAgt\": {\n        \"FinInstnId\": {\n          \"ClrSysMmbId\": {\n            \"MmbId\": \"fsp\"\n          }\n        }\n      },\n      \"InstdAgt\": {\n        \"FinInstnId\": {\n          \"ClrSysMmbId\": {\n            \"MmbId\": \"fsp\"\n          }\n        }\n      }\n    }\n  }\n}"
             },
             "url": {
               "raw": "{{tmsBaseUrl}}/v1/evaluate/iso20022/pacs.002.001.12",
@@ -346,6 +358,37 @@
                 "pacs.002.001.12"
               ]
             }
+          }
+        }
+      ]
+    },
+    {
+      "name": "PPA - Operator (US-PPA-15/17)",
+      "description": "mTLS-only listener (OPERATOR_PORT, default 3010) - a client certificate must be configured in Postman’s own Certificate manager (Settings → Certificates) for operatorBaseUrl, since client certs are not portable via a collection export. curl works without that setup: npm run curl:operator:replay (see package.json).",
+      "item": [
+        {
+          "name": "Replay a DLQ entry",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{operatorBaseUrl}}/dlq/{{dlqReplayId}}/{{dlqReplayMsgType}}/replay",
+              "host": [
+                "{{operatorBaseUrl}}"
+              ],
+              "path": [
+                "dlq",
+                "{{dlqReplayId}}",
+                "{{dlqReplayMsgType}}",
+                "replay"
+              ]
+            },
+            "description": "id/msgType together identify the write_ahead row (keyed by both, not id alone - a request and its callback can share the same id). Outcome in the response body: resumed | failed (200), notFound (404), notFailed - not a DLQ entry (409), deferred - PPA→TMS circuit breaker open, retry shortly (503)."
           }
         }
       ]

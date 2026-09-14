@@ -42,6 +42,16 @@ export interface CacheConfig {
    * retune once real DRPP transit/lag numbers exist.
    */
   correlationTtlSeconds: number;
+  /**
+   * US-PPA-16: how close to expiry (remaining ValKey TTL, in seconds) an
+   * in-progress leg must be before `correlation-park.service.ts` parks it.
+   * ValKey has no "about to expire" push notification, only "expired" after
+   * the fact - this threshold is what turns the periodic `SCAN` sweep
+   * (`parkScanIntervalMs` below) into an effective early-warning window.
+   */
+  parkThresholdSeconds: number;
+  /** Scan cadence for the TTL-expiry monitor (US-PPA-16) - a simple in-process interval timer, same operational-choice reasoning as US-PPA-15's DLQ purge scheduler. */
+  parkScanIntervalMs: number;
 }
 
 /**

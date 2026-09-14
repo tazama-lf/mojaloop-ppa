@@ -6,6 +6,12 @@ import { destroyOperatorServer, initializeOperatorServer } from './clients/opera
 import { destroyPostgresClient, initializePostgresClient } from './clients/postgres.js';
 import { configuration } from './config.js';
 import { loggerService } from './logger.js';
+import {
+  startCorrelationParkScheduler,
+  startParkedCorrelationPurgeScheduler,
+  stopCorrelationParkScheduler,
+  stopParkedCorrelationPurgeScheduler,
+} from './services/correlation-park.service.js';
 import { processEnvelope } from './services/pipeline.service.js';
 import { startDlqPurgeScheduler, stopDlqPurgeScheduler, sweepPendingEntries } from './services/write-ahead.service.js';
 
@@ -18,6 +24,8 @@ export const runServer = async (): Promise<void> => {
   await Promise.all([initializePostgresClient(), initializeCacheClient()]);
   await sweepPendingEntries(processEnvelope);
   startDlqPurgeScheduler();
+  startCorrelationParkScheduler();
+  startParkedCorrelationPurgeScheduler();
   await Promise.all([initializeMetricsServer(), initializeOperatorServer()]);
   fastify = await initializeFastifyClient();
   await fastify.listen({ port: configuration.port, host: configuration.host });
@@ -28,6 +36,8 @@ const shutdown = async (signal: string): Promise<void> => {
   loggerService.log(`Received ${signal}, shutting down`, 'shutdown');
   try {
     stopDlqPurgeScheduler();
+    stopCorrelationParkScheduler();
+    stopParkedCorrelationPurgeScheduler();
     await Promise.all([destroyFastifyClient(), destroyMetricsServer(), destroyOperatorServer()]);
     await Promise.all([destroyPostgresClient(), destroyCacheClient()]);
   } catch (err) {

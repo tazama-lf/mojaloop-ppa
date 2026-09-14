@@ -169,6 +169,51 @@ export async function clearState(anchor: string): Promise<void> {
   await client.del(`${CORRELATION_KEY_PREFIX}${anchor}`);
 }
 
+/** One correlation leg found within `scanAtRiskCorrelations`'s TTL threshold, still in-progress (US-PPA-16 AC). */
+export interface AtRiskLeg {
+  anchor: string;
+  ttlSeconds: number;
+  state: TransactionState;
+}
+
+const SCAN_COUNT = 100;
+const KEY_HAS_NO_TTL = -1; // exists but never expires - defensive only, `mergeState` always sets one
+const INITIAL_CURSOR = '0';
+
+/**
+ * US-PPA-16: finds correlation legs within `thresholdSeconds` of their
+ * ValKey TTL that are still "in-progress" per the AC (pacs.008 sent, pacs.002
+ * not yet - a completed leg's key is already gone, `dispatchToTms` deletes
+ * it on pacs.002 success, so a live key with `pacs008SentIds` set IS exactly
+ * this condition). ValKey has no push notification for "about to expire",
+ * only "expired" after the fact - so this is a periodic `SCAN`, not a
+ * subscription. `SCAN` (not `KEYS`) so this never blocks the server on a
+ * large keyspace; sequential per-key `TTL`/`HGETALL` calls are unavoidable
+ * (no batched "TTL of these N keys" primitive), and this runs on a slow
+ * interval (`correlation-park.service.ts`), not a hot path.
+ */
+export async function scanAtRiskCorrelations(thresholdSeconds: number): Promise<AtRiskLeg[]> {
+  if (!client) throw new Error('Cache client is not initialized');
+  const atRisk: AtRiskLeg[] = [];
+  let cursor = INITIAL_CURSOR;
+  do {
+    // eslint-disable-next-line no-await-in-loop -- SCAN cursoring is inherently sequential (each call depends on the previous cursor)
+    const [nextCursor, keys] = await client.scan(cursor, 'MATCH', `${CORRELATION_KEY_PREFIX}*`, 'COUNT', SCAN_COUNT);
+    cursor = nextCursor;
+    for (const key of keys) {
+      // eslint-disable-next-line no-await-in-loop -- one key at a time, on a slow background scan, not a hot path
+      const ttl = await client.ttl(key);
+      if (ttl <= KEY_HAS_NO_TTL || ttl > thresholdSeconds) continue;
+      const anchor = key.slice(CORRELATION_KEY_PREFIX.length);
+      // eslint-disable-next-line no-await-in-loop -- see above
+      const hash = await client.hgetall(key);
+      const state = hashToState(anchor, hash);
+      if (state.pacs008SentIds !== undefined) atRisk.push({ anchor, ttlSeconds: ttl, state });
+    }
+  } while (cursor !== INITIAL_CURSOR);
+  return atRisk;
+}
+
 export async function destroyCacheClient(): Promise<void> {
   if (!client) return;
   await client.quit();

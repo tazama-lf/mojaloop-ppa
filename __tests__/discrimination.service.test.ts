@@ -59,7 +59,7 @@ describe('discrimination.service', () => {
       await writeAhead(envelope);
       await mergeState('transfer-cb-1', 'corr-1', 'fxQuote', { foo: 'bar' });
 
-      const outcome = await discriminateTransfer('transfer-cb-1');
+      const outcome = await discriminateTransfer('transfer-cb-1', 'request');
       expect(outcome).toBe('cross-border');
 
       const { rows } = await mockPool.query('SELECT status FROM write_ahead WHERE id = $1', ['transfer-cb-1']);
@@ -80,7 +80,7 @@ describe('discrimination.service', () => {
       } as const;
       await writeAhead(envelope);
 
-      const outcome = await discriminateTransfer('transfer-domestic-1');
+      const outcome = await discriminateTransfer('transfer-domestic-1', 'request');
       expect(outcome).toBe('domestic');
 
       const { rows } = await mockPool.query('SELECT status FROM write_ahead WHERE id = $1', ['transfer-domestic-1']);

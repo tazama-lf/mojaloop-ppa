@@ -40,7 +40,7 @@ describe('dispatch.service (US-PPA-13)', () => {
   });
 
   it('on success: claims idempotency, resolves the write-ahead entry, no special-case side effects for pain.001', async () => {
-    const envelope = { id: 'q-1', correlationId: 'corr-1' };
+    const envelope = { id: 'q-1', correlationId: 'corr-1', msgType: 'request' };
     await writeAhead({ ...envelope, eventType: 'QUOTE', msgType: 'request', body: {}, 'fspiop-source': 'x', timestamp: 't' });
     const postToTmsFn = jest.fn(async () => await Promise.resolve(success));
 
@@ -51,7 +51,7 @@ describe('dispatch.service (US-PPA-13)', () => {
   });
 
   it('on a successful pacs.008 send: writes {InstrId, EndToEndId} back into the correlation state (US-PPA-11 dependency)', async () => {
-    const envelope = { id: 'transfer-1', correlationId: 'corr-1' };
+    const envelope = { id: 'transfer-1', correlationId: 'corr-1', msgType: 'request' };
     await writeAhead({ ...envelope, eventType: 'TRANSFER', msgType: 'request', body: {}, 'fspiop-source': 'x', timestamp: 't' });
     await mergeState('anchor-pacs008', 'corr-1', undefined, undefined); // establish the entry
     const postToTmsFn = jest.fn(async () => await Promise.resolve(success));
@@ -65,7 +65,7 @@ describe('dispatch.service (US-PPA-13)', () => {
   });
 
   it('on a successful pacs.002 send: clears the correlation state entirely (terminal message, FSD §6.4.4)', async () => {
-    const envelope = { id: 'transfer-2', correlationId: 'corr-1' };
+    const envelope = { id: 'transfer-2', correlationId: 'corr-1', msgType: 'callback' };
     await writeAhead({ ...envelope, eventType: 'TRANSFER', msgType: 'callback', body: {}, 'fspiop-source': 'x', timestamp: 't' });
     await mergeState('anchor-pacs002', 'corr-1', 'quote', { some: 'data' });
     const postToTmsFn = jest.fn(async () => await Promise.resolve(success));
@@ -79,7 +79,7 @@ describe('dispatch.service (US-PPA-13)', () => {
   });
 
   it('a duplicate {id, isoMessageType} (already claimed) resolves the entry without attempting a send', async () => {
-    const envelope = { id: 'transfer-3', correlationId: 'corr-1' };
+    const envelope = { id: 'transfer-3', correlationId: 'corr-1', msgType: 'request' };
     await writeAhead({ ...envelope, eventType: 'TRANSFER', msgType: 'request', body: {}, 'fspiop-source': 'x', timestamp: 't' });
     const postToTmsFn = jest.fn(async () => await Promise.resolve(success));
 
@@ -91,7 +91,7 @@ describe('dispatch.service (US-PPA-13)', () => {
   });
 
   it('a 4xx dead-letters without retry and releases the claim (a corrected resend must not be blocked as a false duplicate)', async () => {
-    const envelope = { id: 'transfer-4', correlationId: 'corr-1' };
+    const envelope = { id: 'transfer-4', correlationId: 'corr-1', msgType: 'request' };
     await writeAhead({ ...envelope, eventType: 'TRANSFER', msgType: 'request', body: {}, 'fspiop-source': 'x', timestamp: 't' });
     const postToTmsFn = jest.fn(async () => await Promise.resolve(clientError));
 
@@ -108,7 +108,7 @@ describe('dispatch.service (US-PPA-13)', () => {
   });
 
   it('exhausts retries on repeated 5xx, dead-letters, and releases the claim - each attempt records a circuit-breaker failure', async () => {
-    const envelope = { id: 'transfer-5', correlationId: 'corr-1' };
+    const envelope = { id: 'transfer-5', correlationId: 'corr-1', msgType: 'request' };
     await writeAhead({ ...envelope, eventType: 'TRANSFER', msgType: 'request', body: {}, 'fspiop-source': 'x', timestamp: 't' });
     const postToTmsFn = jest.fn(async () => await Promise.resolve(serverError));
     const sleepFn = jest.fn(noopSleep);
@@ -122,7 +122,7 @@ describe('dispatch.service (US-PPA-13)', () => {
   });
 
   it('a 5xx followed by a success on retry: recovers, resolves the entry, and does not exhaust the budget', async () => {
-    const envelope = { id: 'transfer-6', correlationId: 'corr-1' };
+    const envelope = { id: 'transfer-6', correlationId: 'corr-1', msgType: 'request' };
     await writeAhead({ ...envelope, eventType: 'TRANSFER', msgType: 'request', body: {}, 'fspiop-source': 'x', timestamp: 't' });
     const postToTmsFn = jest.fn<() => Promise<TmsSendOutcome>>().mockResolvedValueOnce(serverError).mockResolvedValueOnce(success);
     const sleepFn = jest.fn(noopSleep);
@@ -135,7 +135,7 @@ describe('dispatch.service (US-PPA-13)', () => {
   });
 
   it('does not claim or attempt a send while the circuit breaker is open, leaving the entry untouched (pending)', async () => {
-    const envelope = { id: 'transfer-7', correlationId: 'corr-1' };
+    const envelope = { id: 'transfer-7', correlationId: 'corr-1', msgType: 'request' };
     await writeAhead({ ...envelope, eventType: 'TRANSFER', msgType: 'request', body: {}, 'fspiop-source': 'x', timestamp: 't' });
     const { failureThreshold } = configuration.tms.circuitBreaker;
     for (let i = 0; i < failureThreshold; i += 1) recordTmsFailure();

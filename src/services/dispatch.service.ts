@@ -6,8 +6,10 @@ import { IsoMessageType } from '../interfaces/classification.js';
 import type { TransactionState } from '../interfaces/correlation.js';
 import type { EventEnvelope } from '../interfaces/event-envelope.js';
 import type { Pacs008Message } from '../interfaces/translation.js';
+import { backoffWithJitter } from './backoff.js';
 import { isTmsCircuitOpen, recordTmsFailure, recordTmsSuccess } from './circuit-breaker.service.js';
 import { claimTriggerOnce, releaseTriggerClaim } from './idempotency.service.js';
+import { deleteParkedCorrelation } from './parked-correlation.service.js';
 import { loggerService } from '../logger.js';
 import { markWriteAheadFailed, resolveWriteAhead } from './write-ahead.service.js';
 
@@ -17,14 +19,6 @@ const sleep = async (ms: number): Promise<void> => {
 
 const FIRST_ATTEMPT = 1;
 const NEXT_ATTEMPT = 1;
-const EXPONENT_BASE = 2;
-const JITTER_FACTOR = 0.5;
-
-/** Exponential backoff (attempt 1 -> baseDelayMs, attempt 2 -> 2x, attempt 3 -> 4x, ...) plus up to 50% extra jitter. */
-function backoffWithJitter(attempt: number): number {
-  const exponential = configuration.tms.retry.baseDelayMs * EXPONENT_BASE ** (attempt - FIRST_ATTEMPT);
-  return exponential + Math.random() * exponential * JITTER_FACTOR;
-}
 
 /** Injectable seams for the send path, so tests never touch a real network call or a real delay. */
 export interface DispatchDeps {
@@ -62,7 +56,7 @@ async function sendWithRetry(ctx: RetryContext): Promise<TmsSendOutcome> {
   recordTmsFailure();
   if (attempt >= configuration.tms.retry.maxAttempts) return outcome;
 
-  await deps.sleepFn(backoffWithJitter(attempt));
+  await deps.sleepFn(backoffWithJitter(configuration.tms.retry.baseDelayMs, attempt));
   return await sendWithRetry({ ...ctx, attempt: attempt + NEXT_ATTEMPT });
 }
 
@@ -88,7 +82,7 @@ export interface TmsPayload {
 }
 
 export async function dispatchToTms(
-  envelope: Pick<EventEnvelope, 'id' | 'correlationId'>,
+  envelope: Pick<EventEnvelope, 'id' | 'correlationId' | 'msgType'>,
   state: TransactionState,
   payload: TmsPayload,
   deps: DispatchDeps = {},
@@ -104,7 +98,7 @@ export async function dispatchToTms(
   const claimed = await claimTriggerOnce(envelope.id, isoMessageType);
   if (!claimed) {
     // Already delivered (US-PPA-04 AC) - not re-sent, just resolved.
-    await resolveWriteAhead(envelope.id);
+    await resolveWriteAhead(envelope.id, envelope.msgType);
     return;
   }
 
@@ -117,13 +111,15 @@ export async function dispatchToTms(
     }
     if (isoMessageType === IsoMessageType.Pacs002) {
       await clearState(state.key);
+      // US-PPA-16: a resolved leg's parked snapshot (if any) is done too - no-op if nothing was ever parked.
+      await deleteParkedCorrelation(state.key);
     }
-    await resolveWriteAhead(envelope.id);
+    await resolveWriteAhead(envelope.id, envelope.msgType);
     loggerService.log(`${isoMessageType} for ${envelope.id} sent to TMS`, 'dispatchToTms');
     return;
   }
 
   await releaseTriggerClaim(envelope.id, isoMessageType);
   const code = outcome.kind === 'client-error' ? 'TMS_CLIENT_ERROR' : 'TMS_DELIVERY_FAILED';
-  await markWriteAheadFailed(envelope.id, { code, description: outcome.description }, isoMessageType);
+  await markWriteAheadFailed(envelope.id, envelope.msgType, { code, description: outcome.description }, isoMessageType);
 }

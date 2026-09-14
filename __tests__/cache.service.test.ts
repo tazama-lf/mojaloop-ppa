@@ -1,7 +1,8 @@
 import { beforeAll, describe, expect, it } from '@jest/globals';
 import './helpers/ioredis-package-mock.js';
 
-const { getIdMap, initializeCacheClient, mergeState, setIdMap } = await import('../src/clients/cache.js');
+const { getIdMap, initializeCacheClient, mergeState, scanAtRiskCorrelations, setIdMap } = await import('../src/clients/cache.js');
+const Redis = (await import('ioredis')).Redis;
 
 const ANCHOR = '01KZRP0E6JT2BX5EA20AQPTX6F';
 
@@ -60,6 +61,42 @@ describe('clients/cache', () => {
     it('resolves the fxtransfer namespace independently of quote', async () => {
       await setIdMap('fxtransfer', 'commit-id-1', ANCHOR);
       expect(await getIdMap('fxtransfer', 'commit-id-1')).toBe(ANCHOR);
+    });
+  });
+
+  describe('scanAtRiskCorrelations (US-PPA-16)', () => {
+    // A second client instance, sharing ioredis-mock's default in-process store with the
+    // one `initializeCacheClient` constructs internally - used only to force a key's TTL
+    // down without going through `mergeState`'s own fixed correlationTtlSeconds.
+    const raw = new Redis();
+
+    it('finds an in-progress leg (pacs008SentIds set) within the given TTL threshold', async () => {
+      const anchor = `${ANCHOR}-at-risk`;
+      await mergeState(anchor, 'corr-park-1', 'pacs008SentIds', { instrId: 'i-1', endToEndId: 'e-1' });
+      await raw.expire(`correlation:${anchor}`, 5);
+
+      const atRisk = await scanAtRiskCorrelations(10);
+      expect(atRisk.map((leg) => leg.anchor)).toContain(anchor);
+      const found = atRisk.find((leg) => leg.anchor === anchor);
+      expect(found?.state.pacs008SentIds).toEqual({ instrId: 'i-1', endToEndId: 'e-1' });
+    });
+
+    it('ignores a leg outside the TTL threshold', async () => {
+      const anchor = `${ANCHOR}-not-at-risk`;
+      await mergeState(anchor, 'corr-park-2', 'pacs008SentIds', { instrId: 'i-2', endToEndId: 'e-2' });
+      await raw.expire(`correlation:${anchor}`, 300);
+
+      const atRisk = await scanAtRiskCorrelations(10);
+      expect(atRisk.map((leg) => leg.anchor)).not.toContain(anchor);
+    });
+
+    it('ignores a leg within the threshold that has no pacs008SentIds (not yet "in-progress" per the AC)', async () => {
+      const anchor = `${ANCHOR}-no-pacs008`;
+      await mergeState(anchor, 'corr-park-3', 'quote', { payer: 'X' });
+      await raw.expire(`correlation:${anchor}`, 5);
+
+      const atRisk = await scanAtRiskCorrelations(10);
+      expect(atRisk.map((leg) => leg.anchor)).not.toContain(anchor);
     });
   });
 });

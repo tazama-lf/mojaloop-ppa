@@ -2,6 +2,7 @@ import { Pool } from 'pg';
 import { configuration } from '../config.js';
 import { auditLogSchemaSql } from '../schemas/audit-log.js';
 import { idempotencySchemaSql } from '../schemas/idempotency.js';
+import { parkedCorrelationSchemaSql } from '../schemas/parked-correlation.js';
 import { writeAheadSchemaSql } from '../schemas/write-ahead.js';
 
 /**
@@ -30,6 +31,7 @@ export async function initializePostgresClient(): Promise<Pool> {
   await client.query(writeAheadSchemaSql);
   await client.query(idempotencySchemaSql);
   await client.query(auditLogSchemaSql);
+  await client.query(parkedCorrelationSchemaSql);
   return client;
 }
 

@@ -451,19 +451,21 @@ function translateTxSts(transferState: string | undefined, envelopeId: string): 
 }
 
 /**
- * `OrgnlInstrId`/`OrgnlEndToEndId` must resolve from the cached mapping
- * US-PPA-10 writes after a successful pacs.008 send (FSD §6.4.5) - PPA
- * never assumes `transactionId` == `transferId`. That write doesn't exist
- * yet in this codebase (US-PPA-10's own deferred item, gated on US-PPA-13's
- * real send), so this genuinely has nothing to resolve against in the live
- * pipeline right now - it comes back empty and logged, which is the honest
- * behaviour until that write lands, not a bug in this resolution logic
- * itself (tested separately, against an injected `pacs008SentIds`).
+ * `OrgnlInstrId`/`OrgnlEndToEndId` resolve from the cached mapping
+ * `dispatch.service.ts` writes back after a successful pacs.008 send (FSD
+ * §6.4.5, wired in US-PPA-13) - PPA never assumes `transactionId` ==
+ * `transferId`. This function itself has nothing to fall back to (it's a
+ * pure mapping step, no I/O) - by the time `buildPacs002` is called,
+ * `pipeline.service.ts`'s `resolveTransferState` (US-PPA-16, R-04) has
+ * already guaranteed `pacs008SentIds` is present, either from the live
+ * cache or the parked-correlation store, refusing the send entirely
+ * otherwise. The `undefined` branch below is defensive only in the real
+ * pipeline - still exercised directly in `translation.service.test.ts`.
  */
 function resolveOriginalIds(state: TransactionState, envelopeId: string): { OrgnlInstrId: string; OrgnlEndToEndId: string } {
   if (state.pacs008SentIds === undefined) {
     loggerService.warn(
-      `pacs.002 for ${envelopeId}: no cached pacs.008 identifier mapping found - OrgnlInstrId/OrgnlEndToEndId will be empty (US-PPA-10's post-send write isn't wired yet)`,
+      `pacs.002 for ${envelopeId}: no cached pacs.008 identifier mapping found - OrgnlInstrId/OrgnlEndToEndId will be empty`,
       'buildPacs002',
     );
     return { OrgnlInstrId: '', OrgnlEndToEndId: '' };

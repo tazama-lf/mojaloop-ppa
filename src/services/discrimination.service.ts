@@ -39,12 +39,12 @@ export type DiscriminationOutcome = 'cross-border' | 'domestic';
  * dead-letter it after exhausting its retry budget - directly violating the
  * AC's "no DLQ entry" requirement.
  */
-export async function discriminateTransfer(anchor: string): Promise<DiscriminationOutcome> {
+export async function discriminateTransfer(anchor: string, msgType: string): Promise<DiscriminationOutcome> {
   const state = await getState(anchor);
   if (isCrossBorder(state)) return 'cross-border';
 
   recordDomesticTransferDiscarded();
-  await resolveWriteAhead(anchor);
+  await resolveWriteAhead(anchor, msgType);
   loggerService.log(`TRANSFER ${anchor} discarded as domestic - no FX-quote state, no determiningTransferId`, 'discriminateTransfer');
   return 'domestic';
 }
