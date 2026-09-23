@@ -7,7 +7,7 @@ import type { TransactionState } from '../interfaces/correlation.js';
 import { backoffWithJitter } from './backoff.js';
 import { classifyTrigger } from './classification.service.js';
 import { correlateEvent } from './correlation.service.js';
-import { discriminateTransfer } from './discrimination.service.js';
+import { discriminateQuote, discriminateTransfer } from './discrimination.service.js';
 import { dispatchToTms } from './dispatch.service.js';
 import { recordLocalValidationFailed } from './metrics.service.js';
 import {
@@ -20,7 +20,15 @@ import {
   resolvePain001Pin,
   resolvePain013Pin,
 } from './translation.service.js';
-import { checkPacs008Completeness, validatePacs002, validatePacs008, validatePain001, validatePain013 } from './validation.service.js';
+import {
+  checkPacs008Completeness,
+  checkPain001Completeness,
+  checkPain013Completeness,
+  validatePacs002,
+  validatePacs008,
+  validatePain001,
+  validatePain013,
+} from './validation.service.js';
 import { getParkedCorrelation } from './parked-correlation.service.js';
 import { WriteAheadStatus } from '../interfaces/write-ahead.js';
 import { getWriteAheadEntry, markWriteAheadFailed, resolveWriteAhead } from './write-ahead.service.js';
@@ -89,6 +97,12 @@ export async function processEnvelope(envelope: EventEnvelope, deps: ProcessEnve
     const result = await discriminateTransfer(outcome.state.key, envelope.msgType);
     if (result === 'domestic') return; // discriminateTransfer already resolved write-ahead and counted the discard.
   }
+  // FSD-owner-confirmed: a QUOTE with no FX leg can never build EqvtAmt (schema-required) - discard
+  // before mapping rather than sending a fabricated rate (see discrimination.service.ts's discriminateQuote).
+  if (envelope.eventType === EventType.Quote) {
+    const result = await discriminateQuote(outcome.state.key, envelope.id, envelope.msgType);
+    if (result === 'domestic') return; // discriminateQuote already resolved write-ahead and counted the discard.
+  }
 
   // US-PPA-08/09/10/11 + US-PPA-12/13: map, pin, locally validate, then send
   // to TMS - one handler per {eventType, msgType} pair, looked up rather
@@ -128,17 +142,19 @@ async function handlePain001(envelope: EventEnvelope, state: TransactionState, _
     await deadLetterOnValidationFailure(envelope, IsoMessageType.Pain001, result.errors ?? '');
     return;
   }
+  if (await deadLetterIfIncomplete(envelope, IsoMessageType.Pain001, checkPain001Completeness(message))) return;
   await dispatchToTms(envelope, state, { isoMessageType: IsoMessageType.Pain001, message });
 }
 
 async function handlePain013(envelope: EventEnvelope, state: TransactionState, _deps: Required<ProcessEnvelopeDeps>): Promise<void> {
   const pin = await resolvePain013Pin(state.key, envelope.correlationId, state);
-  const message = buildPain013(envelope, pin);
+  const message = buildPain013(envelope, state, pin);
   const result = validatePain013(message, envelope.id);
   if (!result.valid) {
     await deadLetterOnValidationFailure(envelope, IsoMessageType.Pain013, result.errors ?? '');
     return;
   }
+  if (await deadLetterIfIncomplete(envelope, IsoMessageType.Pain013, checkPain013Completeness(message))) return;
   await dispatchToTms(envelope, state, { isoMessageType: IsoMessageType.Pain013, message });
 }
 
@@ -151,15 +167,7 @@ async function handlePacs008(envelope: EventEnvelope, state: TransactionState, d
     await deadLetterOnValidationFailure(envelope, IsoMessageType.Pacs008, result.errors ?? '');
     return;
   }
-  const missingIdentityFields = checkPacs008Completeness(message);
-  if (missingIdentityFields.length > NO_MISSING_FIELDS) {
-    await deadLetterOnValidationFailure(
-      envelope,
-      IsoMessageType.Pacs008,
-      `field-completeness check failed - empty: ${missingIdentityFields.join(', ')}`,
-    );
-    return;
-  }
+  if (await deadLetterIfIncomplete(envelope, IsoMessageType.Pacs008, checkPacs008Completeness(message))) return;
   await dispatchToTms(envelope, state, { isoMessageType: IsoMessageType.Pacs008, message });
   await reconcileHeldFulfil(state.key, deps);
 }
@@ -264,6 +272,13 @@ async function handlePacs002(envelope: EventEnvelope, state: TransactionState, d
     return;
   }
   await dispatchToTms(envelope, resolvedState, { isoMessageType: IsoMessageType.Pacs002, message });
+}
+
+/** R-35 (and its pain.001/pain.013 counterpart): dead-letters when any identity field came back empty. Returns whether it did, so the caller can stop. */
+async function deadLetterIfIncomplete(envelope: EventEnvelope, messageType: IsoMessageType, missingFields: string[]): Promise<boolean> {
+  if (missingFields.length === NO_MISSING_FIELDS) return false;
+  await deadLetterOnValidationFailure(envelope, messageType, `field-completeness check failed - empty: ${missingFields.join(', ')}`);
+  return true;
 }
 
 /** US-PPA-12: a local-validation or field-completeness failure is a genuine, immediate dead-letter - see this file's doc comment for why. */

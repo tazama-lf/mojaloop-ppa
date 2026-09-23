@@ -2,98 +2,26 @@ import { ulid } from 'ulid';
 import { mergeState } from '../clients/cache.js';
 import type { EventEnvelope } from '../interfaces/event-envelope.js';
 import type { MergeableField, TransactionState } from '../interfaces/correlation.js';
-import type { Pacs002Message, Pacs008Message, Pain001Message, Pain013Message, TxSts } from '../interfaces/translation.js';
+import type { Pacs002Message, Pacs008Message, TxSts } from '../interfaces/translation.js';
 import { decodeIlpPacketData } from './ilp.service.js';
 import { loggerService } from '../logger.js';
 
-interface Pin {
-  msgId: string;
-  creDtTm: string;
-}
+import {
+  ZERO_AMOUNT,
+  buildAccount,
+  buildPacs008Party,
+  readComplexName,
+  readFxPair,
+  readMoney,
+  readString,
+  resolveChrgBr,
+  resolvePurposeCode,
+  resolveSttlmMtd,
+  type Pin,
+} from './translation-helpers.js';
 
-/** Reads a dot-path out of an unknown-shaped object, returning it only if it's the expected primitive type. */
-function readPath<T>(source: unknown, path: readonly string[], isType: (v: unknown) => v is T): T | undefined {
-  let current: unknown = source;
-  for (const segment of path) {
-    if (current === null || typeof current !== 'object') return undefined;
-    current = (current as Record<string, unknown>)[segment];
-  }
-  return isType(current) ? current : undefined;
-}
-
-const isString = (v: unknown): v is string => typeof v === 'string' && v !== '';
-const readString = (source: unknown, path: readonly string[]): string | undefined => readPath(source, path, isString);
-
-const NO_PARTS = 0;
-const ZERO_AMOUNT = 0;
-
-/** Mojaloop's `{ currency, amount }` money shape - parsed to a number for Tazama's `{ Amt, Ccy }`. */
-function readMoney(source: unknown, path: readonly string[]): { Amt: number; Ccy: string } | undefined {
-  const currency = readString(source, [...path, 'currency']);
-  const amountRaw = readString(source, [...path, 'amount']);
-  if (currency === undefined || amountRaw === undefined) return undefined;
-  const amount = Number(amountRaw);
-  return Number.isFinite(amount) ? { Amt: amount, Ccy: currency } : undefined;
-}
-
-/**
- * Joins the quote request's `personalInfo.complexName` into one display
- * name (FSD §7: "Firstname-Test Middlename-Test Lastname-Test") - the only
- * legal-name representation Tazama's `Nm` field takes.
- */
-function readComplexName(source: unknown, basePath: readonly string[]): string | undefined {
-  const first = readString(source, [...basePath, 'firstName']);
-  const middle = readString(source, [...basePath, 'middleName']);
-  const last = readString(source, [...basePath, 'lastName']);
-  const parts = [first, middle, last].filter(isString);
-  return parts.length > NO_PARTS ? parts.join(' ') : undefined;
-}
-
-function buildParty(body: unknown): { Nm: string; Id?: { PrvtId: { DtAndPlcOfBirth: { BirthDt: string } } } } | undefined {
-  const name = readComplexName(body, ['payer', 'personalInfo', 'complexName']);
-  if (name === undefined) return undefined;
-  const birthDt = readString(body, ['payer', 'personalInfo', 'dateOfBirth']);
-  return { Nm: name, ...(birthDt === undefined ? {} : { Id: { PrvtId: { DtAndPlcOfBirth: { BirthDt: birthDt } } } }) };
-}
-
-/**
- * `Cdtr.Nm` degrades to the payee's MSISDN when no payee display name is
- * available - FSD Open Item #4's confirmed interim behaviour, not a gap.
- * No quote-request field carries a payee display name at all (confirmed -
- * see FSD §7's flag on `PUT /parties` not being a real Kafka event for this
- * pipeline), so this is the only path, not a fallback among several.
- */
-function resolveCreditorName(body: unknown): string | undefined {
-  return readString(body, ['payee', 'partyIdInfo', 'partyIdentifier']);
-}
-
-/**
- * `Amt.EqvtAmt` (payer-currency equivalent of the payee-currency `InstdAmt`)
- * is only knowable once the FX quote is agreed - the request leg's
- * `targetAmount` carries no `amount`, only a currency (FSD §7). Reads from
- * the cached FXQUOTE **callback** for that reason, not the request.
- *
- * Field-direction flag: `CcyOfTrf`/`XchgRateInf.UnitCcy` are populated per a
- * best-effort reading of the ISO 20022 element (no full worked pain.001
- * JSON sample exists in the FSD to verify direction against, unlike
- * pacs.008's §7 sample) - `CcyOfTrf` is set to the payee/settlement
- * currency and `UnitCcy` to the same, mirroring pacs.008's own source/target
- * derivation (§6.5's mapping row). Worth confirming once real schema
- * validation (US-PPA-12) or a Tazama-side worked example is available.
- */
-function buildEqvtAmt(
-  fxQuoteCallback: Record<string, unknown> | undefined,
-): Pain001Message['CstmrCdtTrfInitn']['PmtInf']['CdtTrfTxInf']['Amt']['EqvtAmt'] {
-  if (fxQuoteCallback === undefined) return undefined;
-  const source = readMoney(fxQuoteCallback, ['conversionTerms', 'sourceAmount']);
-  const target = readMoney(fxQuoteCallback, ['conversionTerms', 'targetAmount']);
-  if (source === undefined || target === undefined || target.Amt === ZERO_AMOUNT) return undefined;
-  return {
-    Amt: source,
-    CcyOfTrf: target.Ccy,
-    XchgRateInf: { UnitCcy: target.Ccy, XchgRate: source.Amt / target.Amt },
-  };
-}
+// The quote-stage builders live in their own module (see translation-helpers.ts) - re-exported so existing imports keep working.
+export { buildPain001, buildPain013 } from './quote-translation.service.js';
 
 /**
  * Resolves a translated message's pinned `GrpHdr.MsgId`/`CreDtTm`,
@@ -126,172 +54,6 @@ export async function resolvePacs008Pin(anchor: string, correlationId: string, s
 
 export async function resolvePacs002Pin(anchor: string, correlationId: string, state: TransactionState): Promise<Pin> {
   return await resolvePin('pacs002Pin', state.pacs002Pin, anchor, correlationId);
-}
-
-/**
- * Pure field mapping (FSD §6.4.3/§6.5) - no I/O. `envelope` is the QUOTE
- * request; `state` is the correlation entry as of this same processing
- * step (already includes this envelope's own merged body under `quote`,
- * and any cached FX-quote enrichment under `fxQuote`/`fxQuoteCallback`).
- *
- * Scoped to the fields this story's AC names, not full schema completeness
- * - see `interfaces/translation.ts`'s doc comment for what's intentionally
- * left out, deferred to US-PPA-12's validation pass rather than guessed.
- */
-export function buildPain001(envelope: Pick<EventEnvelope, 'id' | 'body'>, state: TransactionState, pin: Pin): Pain001Message {
-  const { body } = envelope;
-  const quoteId = readString(body, ['quoteId']) ?? '';
-  const instdAmt = readMoney(body, ['amount']) ?? { Amt: ZERO_AMOUNT, Ccy: '' };
-  const party = buildParty(body) ?? { Nm: '' };
-  const creditorName = resolveCreditorName(body);
-
-  if (creditorName === undefined) {
-    loggerService.warn(
-      `pain.001 for ${envelope.id}: no payee display source found (neither a name nor an MSISDN) - Cdtr.Nm will be empty`,
-      'buildPain001',
-    );
-  }
-
-  const determiningTransferId = readString(body, ['determiningTransferId']);
-  const eqvtAmt = buildEqvtAmt(state.fxQuoteCallback);
-  if (eqvtAmt === undefined && determiningTransferId !== undefined) {
-    // FX linkage present but no agreed FX-quote callback cached yet - degraded, not the expected no-FX-leg case (FSD §6.4.6's "An FX quote never arrives" row).
-    loggerService.warn(
-      `pain.001 for ${envelope.id}: determiningTransferId present but no cached FX-quote callback - emitting degraded (no EqvtAmt)`,
-      'buildPain001',
-    );
-  }
-
-  return {
-    TxTp: 'pain.001.001.11',
-    CstmrCdtTrfInitn: {
-      GrpHdr: { MsgId: pin.msgId, CreDtTm: pin.creDtTm, InitgPty: party },
-      PmtInf: {
-        PmtInfId: quoteId,
-        Dbtr: party,
-        CdtTrfTxInf: {
-          PmtId: { EndToEndId: readString(body, ['transactionId']) ?? '' },
-          Amt: { InstdAmt: { Amt: instdAmt }, ...(eqvtAmt === undefined ? {} : { EqvtAmt: eqvtAmt }) },
-          Cdtr: { Nm: creditorName ?? '' },
-        },
-      },
-    },
-  };
-}
-
-/**
- * Reads one scalar value out of a Mojaloop event's `extensionList.extension`
- * array by its ISO-mapping key (e.g. `CdtTrfTxInf.ChrgBr`,
- * `GrpHdr.SttlmInf.SttlmMtd`) - the side-channel the switch attaches its
- * own ISO field mapping under. FSD §7 warns these keys "cannot be copied
- * through unmodified" - but that warning is about *structural* id paths
- * (e.g. `FinInstnId.Othr.Id` vs. Tazama's `FinInstnId.ClrSysMmbId.MmbId`),
- * not a plain scalar value like these two, so reading them directly is
- * safe. Returns `undefined` (not a guessed default) when the key is
- * genuinely absent.
- */
-function readExtensionValue(body: unknown, key: string): string | undefined {
-  const extensions = readPath(body, ['extensionList', 'extension'], (v): v is unknown[] => Array.isArray(v));
-  const entry = extensions?.find((candidate) => readString(candidate, ['key']) === key);
-  return entry === undefined ? undefined : readString(entry, ['value']);
-}
-
-const resolveChrgBr = (body: unknown): string | undefined => readExtensionValue(body, 'CdtTrfTxInf.ChrgBr');
-const resolveSttlmMtd = (body: unknown): string | undefined => readExtensionValue(body, 'GrpHdr.SttlmInf.SttlmMtd');
-
-/**
- * Pure field mapping (FSD §6.4.3/§6.5) - no I/O. `envelope` is the QUOTE
- * callback. Scoped to the fields this story's AC names, same caveat as
- * `buildPain001` re: schema completeness.
- */
-export function buildPain013(envelope: Pick<EventEnvelope, 'id' | 'body'>, pin: Pin): Pain013Message {
-  const { body } = envelope;
-  const chrgBr = resolveChrgBr(body);
-  if (chrgBr === undefined) {
-    loggerService.warn(
-      `pain.013 for ${envelope.id}: no ChrgBr extension key found on the callback - ChrgBr will be absent, not defaulted`,
-      'buildPain013',
-    );
-  }
-
-  const payeeReceiveAmount = readMoney(body, ['payeeReceiveAmount']) ?? { Amt: ZERO_AMOUNT, Ccy: '' };
-  const payeeFspFee = readMoney(body, ['payeeFspFee']) ?? { Amt: ZERO_AMOUNT, Ccy: '' };
-  const payeeFspCommission = readMoney(body, ['payeeFspCommission']);
-
-  return {
-    TxTp: 'pain.013.001.09',
-    CdtrPmtActvtnReq: {
-      GrpHdr: { MsgId: pin.msgId, CreDtTm: pin.creDtTm },
-      PmtInf: {
-        XpryDt: { DtTm: readString(body, ['expiration']) ?? '' },
-        CdtTrfTxInf: {
-          ...(chrgBr === undefined ? {} : { ChrgBr: chrgBr }),
-          SplmtryData: {
-            Envlp: {
-              Doc: {
-                PyeeRcvAmt: { Amt: payeeReceiveAmount },
-                PyeeFinSvcsPrvdrFee: { Amt: payeeFspFee },
-                ...(payeeFspCommission === undefined ? {} : { PyeeFinSvcsPrvdrComssn: { Amt: payeeFspCommission } }),
-              },
-            },
-          },
-        },
-      },
-    },
-  };
-}
-
-const PAYEE_BIRTH_SENTINEL = '1900-01-01';
-const UNKNOWN_CITY = 'Unknown';
-const UNKNOWN_COUNTRY = 'ZZ';
-
-/**
- * `CityOfBirth`/`CtryOfBirth` have no source anywhere in Mojaloop for
- * either party (FSD §7's own sample uses the same sentinel for both payer
- * and payee) - only `BirthDt` differs by party. `birthDt` defaulting to the
- * payee sentinel when not supplied covers the payer's own degraded case
- * (no cached quote request) without a second sentinel constant.
- */
-function buildPacs008Party(
-  name: string,
-  birthDt: string | undefined,
-  msisdn: string,
-): Pacs008Message['FIToFICstmrCdtTrf']['CdtTrfTxInf']['Dbtr'] {
-  return {
-    Nm: name,
-    Id: {
-      PrvtId: {
-        DtAndPlcOfBirth: { BirthDt: birthDt ?? PAYEE_BIRTH_SENTINEL, CityOfBirth: UNKNOWN_CITY, CtryOfBirth: UNKNOWN_COUNTRY },
-        Othr: [{ Id: msisdn, SchmeNm: { Prtry: 'MSISDN' } }],
-      },
-    },
-    CtctDtls: { MobNb: msisdn },
-  };
-}
-
-function buildAccount(msisdn: string, displayName: string): Pacs008Message['FIToFICstmrCdtTrf']['CdtTrfTxInf']['DbtrAcct'] {
-  return { Id: { Othr: [{ Id: msisdn, SchmeNm: { Prtry: 'MSISDN' } }] }, Nm: displayName };
-}
-
-/**
- * Only one confirmed `{scenario, initiatorType} → Purp.Cd` mapping exists
- * (FSD §7's worked example: `TRANSFER`/`CONSUMER` → `MP2P`) - there is no
- * general translation table in the FSD, so anything outside that one
- * combination is left unmapped (`Purp` omitted) and flagged, rather than
- * guessed at.
- */
-const CONFIRMED_PURPOSE_CODES: Readonly<Record<string, string>> = { 'TRANSFER|CONSUMER': 'MP2P' };
-
-function resolvePurposeCode(scenario: string | undefined, initiatorType: string | undefined, envelopeId: string): string | undefined {
-  if (scenario === undefined || initiatorType === undefined) return undefined;
-  const code = CONFIRMED_PURPOSE_CODES[`${scenario}|${initiatorType}`];
-  if (code === undefined) {
-    loggerService.warn(
-      `pacs.008 for ${envelopeId}: no confirmed Purp.Cd mapping for transactionType {scenario: ${scenario}, initiatorType: ${initiatorType}} - Purp omitted rather than guessed`,
-      'resolvePurposeCode',
-    );
-  }
-  return code;
 }
 
 /**
@@ -346,10 +108,8 @@ function resolveFxAmounts(fxQuoteCallback: Record<string, unknown> | undefined):
   instdAmt?: { Amt: number; Ccy: string };
   xchgRate?: string;
 } {
-  const source = readMoney(fxQuoteCallback, ['conversionTerms', 'sourceAmount']);
-  const target = readMoney(fxQuoteCallback, ['conversionTerms', 'targetAmount']);
-  if (source === undefined || target === undefined || target.Amt === ZERO_AMOUNT) return {};
-  return { instdAmt: source, xchgRate: String(source.Amt / target.Amt) };
+  const pair = readFxPair(fxQuoteCallback);
+  return pair === undefined ? {} : { instdAmt: pair.source, xchgRate: String(pair.source.Amt / pair.target.Amt) };
 }
 
 // eslint-disable-next-line complexity -- a wide, mostly-independent field mapping (many optional-field ternaries, not tangled control flow); ilpPacket decode and FX-amount derivation already factored out above

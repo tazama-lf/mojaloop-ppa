@@ -32,6 +32,23 @@ export const recordDomesticTransferDiscarded = (): void => {
 };
 
 /**
+ * Cross-cutting pain mapping pass: the FSD-owner-confirmed answer to "what
+ * happens to a QUOTE with no FX leg" (`EqvtAmt` is schema-required on
+ * pain.001/pain.013, but FSD §6.4.6 expects it absent for a domestic-
+ * currency quote) - discard before mapping, the same shape as
+ * `domesticTransferDiscardedCounter` above, not a degraded send.
+ */
+export const domesticQuoteDiscardedCounter = new Counter({
+  name: 'ppa_domestic_quote_discarded_total',
+  help: 'Count of QUOTE trigger events discarded as domestic - no FX leg, so EqvtAmt is not schema-buildable (FSD §6.4.6, FSD-owner-confirmed)',
+  registers: [registry],
+});
+
+export const recordDomesticQuoteDiscarded = (): void => {
+  domesticQuoteDiscardedCounter.inc();
+};
+
+/**
  * US-PPA-12 AC: a local schema-validation or field-completeness failure
  * "raises an alert" - this counter is that signal (same shape as
  * `domesticTransferDiscardedCounter` above), labeled by message type so a

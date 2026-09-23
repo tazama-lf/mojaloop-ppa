@@ -16,8 +16,15 @@ function buildIlpPacket(embedded: Record<string, unknown>): string {
   return Buffer.from(buf).toString('base64url');
 }
 
-const { checkPacs008Completeness, validatePacs002, validatePacs008, validatePain001, validatePain013 } =
-  await import('../src/services/validation.service.js');
+const {
+  checkPacs008Completeness,
+  checkPain001Completeness,
+  checkPain013Completeness,
+  validatePacs002,
+  validatePacs008,
+  validatePain001,
+  validatePain013,
+} = await import('../src/services/validation.service.js');
 const { buildPacs002, buildPacs008, buildPain001, buildPain013 } = await import('../src/services/translation.service.js');
 
 const baseState = (overrides: Partial<TransactionState>): TransactionState => ({
@@ -165,17 +172,49 @@ const quoteCallbackBody = {
   },
 };
 
+// A quote request/callback carrying every optional-but-relevant field the real corridor capture does, plus the two the capture lacks
+// (payee merchantClassificationCode, and a payer middle name) - so a builder-output test can isolate exactly which fields are still open.
+const completeQuoteRequestBody = {
+  quoteId: 'q1',
+  transactionId: 't1',
+  amount: { currency: 'ZMW', amount: '1' },
+  expiration: '2025-10-13T13:15:07.827Z',
+  payer: {
+    partyIdInfo: { partyIdentifier: '16665551002', fspId: 'payer-fsp' },
+    personalInfo: { complexName: { firstName: 'First', middleName: 'Middle', lastName: 'Last' }, dateOfBirth: '1984-01-01' },
+    name: 'Display-Test',
+  },
+  payee: { partyIdInfo: { partyIdentifier: '16665551001', fspId: 'payee-fsp' }, merchantClassificationCode: '123' },
+  transactionType: { scenario: 'TRANSFER', initiator: 'PAYER', initiatorType: 'CONSUMER' },
+  note: 'test',
+};
+const completeQuoteCallbackBody = {
+  ...quoteCallbackBody,
+  expiration: '2025-10-13T13:15:08.384Z',
+  payeeReceiveAmount: { currency: 'ZMW', amount: '1' },
+};
+
 describe('validation.service', () => {
   describe('validatePain001', () => {
     it('accepts a fully schema-complete message with no fields stripped', () => {
       expect(validatePain001(fullPain001, 'env-1')).toEqual({ valid: true });
     });
 
-    it("rejects this codebase's currently-built output (known, already-documented gap - PmtMtd/ReqdAdvcTp/etc. not yet mapped)", () => {
-      const message = buildPain001({ id: 'q-1', body: quoteRequestBody }, baseState({}), { msgId: 'm', creDtTm: 't' });
+    it('the real builder output validates end to end (cross-cutting pain mapping pass, all four FSD-owner questions answered) with an FX-quote cached', () => {
+      const state = baseState({ fxQuoteCallback: fxQuoteCallbackBody });
+      const message = buildPain001({ id: 'q-1', body: completeQuoteRequestBody }, state, { msgId: 'm', creDtTm: 't' });
+
+      expect(validatePain001(message, 'q-1')).toEqual({ valid: true });
+    });
+
+    it('defaults ChrgBr/MddlNm/MrchntClssfctnCd rather than requiring them from the quote - still rejected on EqvtAmt alone when no FX quote is cached', () => {
+      const message = buildPain001({ id: 'q-1', body: completeQuoteRequestBody }, baseState({}), { msgId: 'm', creDtTm: 't' });
+
       const result = validatePain001(message, 'q-1');
       expect(result.valid).toBe(false);
-      expect(result.errors).toBeTruthy();
+      expect(result.errors?.match(/must have required property/gv)).toHaveLength(1);
+      expect(result.errors).toContain("'EqvtAmt'");
+      for (const field of ["'ChrgBr'", "'MddlNm'", "'MrchntClssfctnCd'"]) expect(result.errors).not.toContain(field);
     });
   });
 
@@ -184,11 +223,57 @@ describe('validation.service', () => {
       expect(validatePain013(fullPain013, 'env-1')).toEqual({ valid: true });
     });
 
-    it("rejects this codebase's currently-built output (known, already-documented gap)", () => {
-      const message = buildPain013({ id: 'q-1', body: quoteCallbackBody }, { msgId: 'm', creDtTm: 't' });
+    it('accepts the real builder output end to end (cached quote request + FX-quote callback + quote callback) with nothing stripped', () => {
+      const state = baseState({ quote: completeQuoteRequestBody, fxQuoteCallback: fxQuoteCallbackBody });
+      const message = buildPain013({ id: 'q-1', body: completeQuoteCallbackBody }, state, { msgId: 'm', creDtTm: 't' });
+
+      expect(validatePain013(message, 'q-1')).toEqual({ valid: true });
+    });
+
+    it('is rejected only for EqvtAmt when the quote has no FX leg (open FSD-owner question)', () => {
+      const state = baseState({ quote: completeQuoteRequestBody });
+      const message = buildPain013({ id: 'q-1', body: completeQuoteCallbackBody }, state, { msgId: 'm', creDtTm: 't' });
+
       const result = validatePain013(message, 'q-1');
       expect(result.valid).toBe(false);
-      expect(result.errors).toBeTruthy();
+      expect(result.errors?.match(/must have required property/gv)).toHaveLength(1);
+      expect(result.errors).toContain("'EqvtAmt'");
+    });
+  });
+
+  describe('checkPain001Completeness / checkPain013Completeness (the pain counterpart of R-35)', () => {
+    it('reports nothing missing for a fully cached quote request', () => {
+      const state = baseState({ quote: completeQuoteRequestBody, fxQuoteCallback: fxQuoteCallbackBody });
+      expect(
+        checkPain001Completeness(buildPain001({ id: 'q-1', body: completeQuoteRequestBody }, state, { msgId: 'm', creDtTm: 't' })),
+      ).toEqual([]);
+      expect(
+        checkPain013Completeness(buildPain013({ id: 'q-1', body: completeQuoteCallbackBody }, state, { msgId: 'm', creDtTm: 't' })),
+      ).toEqual([]);
+    });
+
+    it('names every empty identity field when the quote request was never cached (schema alone would accept the empty strings)', () => {
+      const message = buildPain013({ id: 'q-1', body: completeQuoteCallbackBody }, baseState({}), { msgId: 'm', creDtTm: 't' });
+
+      expect(checkPain013Completeness(message)).toEqual(
+        expect.arrayContaining([
+          'PmtInfId',
+          'PmtId.EndToEndId',
+          'Dbtr.Nm',
+          'Cdtr.Nm',
+          'DbtrAcct.Nm',
+          'CdtrAcct.Nm',
+          'DbtrAgt.MmbId',
+          'CdtrAgt.MmbId',
+        ]),
+      );
+    });
+
+    it('flags an empty payee fspId on pain.001 specifically', () => {
+      const { payee: _payee, ...withoutPayee } = completeQuoteRequestBody;
+      const message = buildPain001({ id: 'q-1', body: withoutPayee }, baseState({}), { msgId: 'm', creDtTm: 't' });
+
+      expect(checkPain001Completeness(message)).toEqual(expect.arrayContaining(['Cdtr.Nm', 'CdtrAcct.Nm', 'CdtrAgt.MmbId']));
     });
   });
 

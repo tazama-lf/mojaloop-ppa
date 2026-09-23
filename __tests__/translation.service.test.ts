@@ -42,6 +42,7 @@ const quoteRequestBody = {
   transactionId: '01K7EV9TNQ1VKX84N0GSQH6MDD',
   amountType: 'SEND',
   amount: { currency: 'ZMW', amount: '1' },
+  expiration: '2025-10-13T13:15:07.827Z',
   payer: {
     partyIdInfo: { partyIdType: 'MSISDN', partyIdentifier: '16665551002', fspId: 'test-mwk-dfsp' },
     personalInfo: {
@@ -75,6 +76,7 @@ const quoteCallbackBody = {
   extensionList: {
     extension: [
       { key: 'GrpHdr.MsgId', value: '01K7EV9XM2F00J5V4PZQTKFE38' },
+      { key: 'GrpHdr.CreDtTm', value: '2025-10-13T13:14:08.386Z' },
       { key: 'CdtTrfTxInf.ChrgBr', value: 'CRED' },
       { key: 'GrpHdr.SttlmInf.SttlmMtd', value: 'CLRG' },
     ],
@@ -83,58 +85,134 @@ const quoteCallbackBody = {
 
 describe('translation.service', () => {
   describe('buildPain001', () => {
-    it('maps the AC-named fields from a quote request with no cached FX quote', () => {
-      const envelope = { id: '01K7EV9X2K4F8J90ZWMRHDNCZN', body: quoteRequestBody };
-      const message = buildPain001(envelope, baseState({}), { msgId: 'msg-1', creDtTm: '2025-10-13T13:14:07.827Z' });
+    const pin = { msgId: 'msg-1', creDtTm: '2025-10-13T13:14:07.827Z' };
+    const payerParty = {
+      Nm: 'Firstname-Test Middlename-Test Lastname-Test',
+      Id: {
+        PrvtId: {
+          DtAndPlcOfBirth: { BirthDt: '1984-01-01', CityOfBirth: 'Unknown', CtryOfBirth: 'ZZ' },
+          Othr: [{ Id: '16665551002', SchmeNm: { Prtry: 'MSISDN' } }],
+        },
+      },
+      CtctDtls: { MobNb: '16665551002' },
+    };
+    const payeeParty = {
+      Nm: '16665551001',
+      Id: {
+        PrvtId: {
+          DtAndPlcOfBirth: { BirthDt: '1900-01-01', CityOfBirth: 'Unknown', CtryOfBirth: 'ZZ' },
+          Othr: [{ Id: '16665551001', SchmeNm: { Prtry: 'MSISDN' } }],
+        },
+      },
+      CtctDtls: { MobNb: '16665551001' },
+    };
 
-      expect(message.TxTp).toBe('pain.001.001.11');
-      expect(message.CstmrCdtTrfInitn.GrpHdr).toMatchObject({ MsgId: 'msg-1', CreDtTm: '2025-10-13T13:14:07.827Z' });
-      expect(message.CstmrCdtTrfInitn.GrpHdr.InitgPty).toEqual({
-        Nm: 'Firstname-Test Middlename-Test Lastname-Test',
-        Id: { PrvtId: { DtAndPlcOfBirth: { BirthDt: '1984-01-01' } } },
+    it('maps every field it has a source for from a quote request with no cached FX quote', () => {
+      const envelope = { id: '01K7EV9X2K4F8J90ZWMRHDNCZN', body: quoteRequestBody };
+      const message = buildPain001(envelope, baseState({}), pin);
+
+      expect(message).toEqual({
+        TxTp: 'pain.001.001.11',
+        CstmrCdtTrfInitn: {
+          GrpHdr: { MsgId: 'msg-1', CreDtTm: '2025-10-13T13:14:07.827Z', NbOfTxs: 1, InitgPty: payerParty },
+          PmtInf: {
+            PmtInfId: '01K7EV9X2K4F8J90ZWMRHDNCZN',
+            PmtMtd: 'TRA',
+            ReqdAdvcTp: { DbtAdvc: { Cd: 'ADWD', Prtry: 'Advice with transaction details' } },
+            ReqdExctnDt: { Dt: '2025-10-13', DtTm: '2025-10-13T13:15:07.827Z' },
+            Dbtr: payerParty,
+            DbtrAcct: { Id: { Othr: [{ Id: '16665551002', SchmeNm: { Prtry: 'MSISDN' } }] }, Nm: 'Display-Test' },
+            DbtrAgt: { FinInstnId: { ClrSysMmbId: { MmbId: 'test-mwk-dfsp' } } },
+            CdtTrfTxInf: {
+              PmtId: { EndToEndId: '01K7EV9TNQ1VKX84N0GSQH6MDD' },
+              PmtTpInf: { CtgyPurp: { Prtry: 'TRANSFER CONSUMER' } },
+              // No cached FX-quote callback - InstdAmt falls back to the request's own amount, EqvtAmt is absent.
+              Amt: { InstdAmt: { Amt: { Amt: 1, Ccy: 'ZMW' } } },
+              ChrgBr: 'SLEV', // FSD-owner-confirmed default - pain.001 never has the payee-stated value (it arrives on the callback)
+              CdtrAgt: { FinInstnId: { ClrSysMmbId: { MmbId: 'test-zmw-dfsp' } } },
+              Cdtr: payeeParty,
+              CdtrAcct: { Id: { Othr: [{ Id: '16665551001', SchmeNm: { Prtry: 'MSISDN' } }] }, Nm: '16665551001' },
+              Purp: { Cd: 'MP2P' },
+              RgltryRptg: { Dtls: { Tp: 'BALANCE OF PAYMENTS', Cd: '100' } },
+              RmtInf: { Ustrd: 'test' },
+              SplmtryData: {
+                Envlp: {
+                  Doc: {
+                    Dbtr: { FrstNm: 'Firstname-Test', MddlNm: 'Middlename-Test', LastNm: 'Lastname-Test', MrchntClssfctnCd: 'BLANK' },
+                    // This capture's payee carries no merchantClassificationCode - BLANK (FSD-owner-confirmed default).
+                    Cdtr: { FrstNm: 'BLANK', MddlNm: 'BLANK', LastNm: 'BLANK', MrchntClssfctnCd: 'BLANK' },
+                    DbtrFinSvcsPrvdrFees: { Ccy: 'ZMW', Amt: 0 },
+                    Xprtn: '2025-10-13T13:15:07.827Z',
+                  },
+                },
+              },
+            },
+          },
+          SplmtryData: { Envlp: { Doc: { InitgPty: { InitrTp: 'CONSUMER', Glctn: { Lat: '0', Long: '0' } } } } },
+        },
       });
-      expect(message.CstmrCdtTrfInitn.PmtInf.Dbtr).toEqual(message.CstmrCdtTrfInitn.GrpHdr.InitgPty);
-      expect(message.CstmrCdtTrfInitn.PmtInf.PmtInfId).toBe('01K7EV9X2K4F8J90ZWMRHDNCZN');
-      expect(message.CstmrCdtTrfInitn.PmtInf.CdtTrfTxInf.PmtId).toEqual({ EndToEndId: '01K7EV9TNQ1VKX84N0GSQH6MDD' });
-      expect(message.CstmrCdtTrfInitn.PmtInf.CdtTrfTxInf.Amt.InstdAmt).toEqual({ Amt: { Amt: 1, Ccy: 'ZMW' } });
-      // No cached FX-quote callback - EqvtAmt is absent, not a degraded/zeroed value (expected per FSD Assumptions).
-      expect(message.CstmrCdtTrfInitn.PmtInf.CdtTrfTxInf.Amt.EqvtAmt).toBeUndefined();
+    });
+
+    it('defaults ChrgBr to SLEV (FSD-owner-confirmed) - pain.001 never has the payee-stated value', () => {
+      const message = buildPain001({ id: 'q-1', body: quoteRequestBody }, baseState({}), pin);
+
+      expect(message.CstmrCdtTrfInitn.PmtInf.CdtTrfTxInf.ChrgBr).toBe('SLEV');
     });
 
     it('degrades Cdtr.Nm to the payee MSISDN (FSD Open Item #4)', () => {
-      const envelope = { id: 'q-1', body: quoteRequestBody };
-      const message = buildPain001(envelope, baseState({}), { msgId: 'msg-1', creDtTm: 'ts' });
+      const message = buildPain001({ id: 'q-1', body: quoteRequestBody }, baseState({}), pin);
 
-      expect(message.CstmrCdtTrfInitn.PmtInf.CdtTrfTxInf.Cdtr).toEqual({ Nm: '16665551001' });
+      expect(message.CstmrCdtTrfInitn.PmtInf.CdtTrfTxInf.Cdtr.Nm).toBe('16665551001');
     });
 
-    it('populates EqvtAmt from the cached FXQUOTE callback (agreed rate), not the request', () => {
-      const envelope = { id: 'q-1', body: quoteRequestBody };
+    it('populates InstdAmt/EqvtAmt from the cached FXQUOTE callback per the validated worked sample: InstdAmt = FX source, EqvtAmt = target, rate = source ÷ target', () => {
       const state = baseState({ fxQuoteCallback: fxQuoteCallbackBody });
-      const message = buildPain001(envelope, state, { msgId: 'msg-1', creDtTm: 'ts' });
+      const message = buildPain001({ id: 'q-1', body: quoteRequestBody }, state, pin);
 
-      expect(message.CstmrCdtTrfInitn.PmtInf.CdtTrfTxInf.Amt.EqvtAmt).toEqual({
-        Amt: { Amt: 60, Ccy: 'MWK' },
-        CcyOfTrf: 'ZMW',
-        XchgRateInf: { UnitCcy: 'ZMW', XchgRate: 60 },
+      expect(message.CstmrCdtTrfInitn.PmtInf.CdtTrfTxInf.Amt).toEqual({
+        InstdAmt: { Amt: { Amt: 60, Ccy: 'MWK' } },
+        EqvtAmt: { Amt: { Amt: 1, Ccy: 'ZMW' }, CcyOfTrf: 'ZMW', XchgRateInf: { UnitCcy: 'MWK', XchgRate: 60 } },
       });
     });
 
     it('omits EqvtAmt (degraded) when determiningTransferId is present but no FX-quote callback is cached', () => {
       const envelope = { id: 'q-1', body: { ...quoteRequestBody, determiningTransferId: quoteRequestBody.transactionId } };
-      const message = buildPain001(envelope, baseState({}), { msgId: 'msg-1', creDtTm: 'ts' });
+      const message = buildPain001(envelope, baseState({}), pin);
 
       expect(message.CstmrCdtTrfInitn.PmtInf.CdtTrfTxInf.Amt.EqvtAmt).toBeUndefined();
     });
 
     it('omits EqvtAmt when only the FXQUOTE request (no agreed amount yet) is cached', () => {
-      const envelope = { id: 'q-1', body: quoteRequestBody };
       const state = baseState({
         fxQuote: { conversionTerms: { sourceAmount: { currency: 'MWK', amount: '60' }, targetAmount: { currency: 'ZMW' } } },
       });
-      const message = buildPain001(envelope, state, { msgId: 'msg-1', creDtTm: 'ts' });
+      const message = buildPain001({ id: 'q-1', body: quoteRequestBody }, state, pin);
 
       expect(message.CstmrCdtTrfInitn.PmtInf.CdtTrfTxInf.Amt.EqvtAmt).toBeUndefined();
+    });
+
+    it('defaults Dbtr.MddlNm to BLANK when the payer has no middle name (FSD-owner-confirmed)', () => {
+      const body = {
+        ...quoteRequestBody,
+        payer: {
+          ...quoteRequestBody.payer,
+          personalInfo: { complexName: { firstName: 'First', lastName: 'Last' }, dateOfBirth: '1984-01-01' },
+        },
+      };
+      const message = buildPain001({ id: 'q-1', body }, baseState({}), pin);
+
+      const { Dbtr } = message.CstmrCdtTrfInitn.PmtInf.CdtTrfTxInf.SplmtryData.Envlp.Doc;
+      expect(Dbtr).toEqual({ FrstNm: 'First', MddlNm: 'BLANK', LastNm: 'Last', MrchntClssfctnCd: 'BLANK' });
+    });
+
+    it("copies the payee's merchantClassificationCode when the quote carries one", () => {
+      const body = {
+        ...quoteRequestBody,
+        payee: { ...quoteRequestBody.payee, merchantClassificationCode: '123' },
+      };
+      const message = buildPain001({ id: 'q-1', body }, baseState({}), pin);
+
+      expect(message.CstmrCdtTrfInitn.PmtInf.CdtTrfTxInf.SplmtryData.Envlp.Doc.Cdtr.MrchntClssfctnCd).toBe('123');
     });
   });
 
@@ -157,35 +235,93 @@ describe('translation.service', () => {
   });
 
   describe('buildPain013', () => {
-    it('maps the AC-named fields from a quote callback, including ChrgBr read from extensionList', () => {
-      const envelope = { id: 'q-1', body: quoteCallbackBody };
-      const message = buildPain013(envelope, { msgId: 'msg-2', creDtTm: '2025-10-13T13:14:08.386Z' });
+    const pin = { msgId: 'msg-2', creDtTm: '2025-10-13T13:14:08.386Z' };
+    const cachedState = (overrides: Partial<TransactionState> = {}): TransactionState =>
+      baseState({ quote: quoteRequestBody, fxQuoteCallback: fxQuoteCallbackBody, ...overrides });
 
-      expect(message.TxTp).toBe('pain.013.001.09');
+    it('maps the callback plus the cached quote request, including ChrgBr read from extensionList', () => {
+      const message = buildPain013({ id: 'q-1', body: quoteCallbackBody }, cachedState(), pin);
+      const request = message.CdtrPmtActvtnReq;
+
       // MsgId is always PPA-generated, never the extensionList's own GrpHdr.MsgId value (FSD §6.5.4).
-      expect(message.CdtrPmtActvtnReq.GrpHdr).toEqual({ MsgId: 'msg-2', CreDtTm: '2025-10-13T13:14:08.386Z' });
-      expect(message.CdtrPmtActvtnReq.PmtInf.XpryDt).toEqual({ DtTm: '2025-10-13T13:15:08.384Z' });
-      expect(message.CdtrPmtActvtnReq.PmtInf.CdtTrfTxInf.ChrgBr).toBe('CRED');
-      expect(message.CdtrPmtActvtnReq.PmtInf.CdtTrfTxInf.SplmtryData.Envlp.Doc).toEqual({
+      expect(request.GrpHdr).toMatchObject({ MsgId: 'msg-2', CreDtTm: '2025-10-13T13:14:08.386Z', NbOfTxs: 1 });
+      expect(request.GrpHdr.InitgPty).toEqual(request.PmtInf.Dbtr);
+      expect(request.PmtInf).toMatchObject({
+        PmtInfId: '01K7EV9X2K4F8J90ZWMRHDNCZN',
+        PmtMtd: 'TRA',
+        ReqdExctnDt: { DtTm: '2025-10-13T13:14:08.386Z' },
+        XpryDt: { DtTm: '2025-10-13T13:15:08.384Z' },
+        DbtrAcct: { Nm: 'Display-Test' },
+        DbtrAgt: { FinInstnId: { ClrSysMmbId: { MmbId: 'test-mwk-dfsp' } } },
+      });
+      expect(request.PmtInf.Dbtr.Nm).toBe('Firstname-Test Middlename-Test Lastname-Test');
+      expect(request.PmtInf.CdtTrfTxInf).toMatchObject({
+        PmtId: { EndToEndId: '01K7EV9TNQ1VKX84N0GSQH6MDD' },
+        PmtTpInf: { CtgyPurp: { Prtry: 'TRANSFER CONSUMER' } },
+        ChrgBr: 'CRED',
+        CdtrAgt: { FinInstnId: { ClrSysMmbId: { MmbId: 'test-zmw-dfsp' } } },
+        Purp: { Cd: 'MP2P' },
+      });
+      expect(request.PmtInf.CdtTrfTxInf.SplmtryData.Envlp.Doc).toEqual({
         PyeeRcvAmt: { Amt: { Amt: 1, Ccy: 'ZMW' } },
         PyeeFinSvcsPrvdrFee: { Amt: { Amt: 0, Ccy: 'ZMW' } },
+        PyeeFinSvcsPrvdrComssn: { Amt: { Amt: 0, Ccy: 'ZMW' } },
+      });
+      expect(request.SplmtryData).toEqual({ Envlp: { Doc: { InitgPty: { Glctn: { Lat: '0', Long: '0' } } } } });
+    });
+
+    it('sends EqvtAmt with no XchgRateInf (the element does not exist on pain.013 - a rate sent there is silently stripped)', () => {
+      const message = buildPain013({ id: 'q-1', body: quoteCallbackBody }, cachedState(), pin);
+
+      expect(message.CdtrPmtActvtnReq.PmtInf.CdtTrfTxInf.Amt).toEqual({
+        InstdAmt: { Amt: { Amt: 60, Ccy: 'MWK' } },
+        EqvtAmt: { Amt: { Amt: 1, Ccy: 'ZMW' }, CcyOfTrf: 'ZMW' },
       });
     });
 
-    it('omits ChrgBr (not a guessed default) when no extensionList key is present', () => {
+    it('defaults ChrgBr to SLEV, degraded, when no extensionList key is present (FSD-owner-confirmed - the callback normally carries it)', () => {
       const envelope = { id: 'q-1', body: { ...quoteCallbackBody, extensionList: { extension: [] } } };
-      const message = buildPain013(envelope, { msgId: 'msg-2', creDtTm: 'ts' });
+      const message = buildPain013(envelope, cachedState(), pin);
 
-      expect(message.CdtrPmtActvtnReq.PmtInf.CdtTrfTxInf.ChrgBr).toBeUndefined();
+      expect(message.CdtrPmtActvtnReq.PmtInf.CdtTrfTxInf.ChrgBr).toBe('SLEV');
     });
 
-    it('includes PyeeFinSvcsPrvdrComssn only when payeeFspCommission is present on the callback', () => {
-      const envelope = { id: 'q-1', body: { ...quoteCallbackBody, payeeFspCommission: { currency: 'ZMW', amount: '2' } } };
-      const message = buildPain013(envelope, { msgId: 'msg-2', creDtTm: 'ts' });
+    it('uses payeeFspCommission when present, and defaults it to zero (schema-required) when absent', () => {
+      const withCommission = { id: 'q-1', body: { ...quoteCallbackBody, payeeFspCommission: { currency: 'ZMW', amount: '2' } } };
+      const present = buildPain013(withCommission, cachedState(), pin);
+      const absent = buildPain013({ id: 'q-1', body: quoteCallbackBody }, cachedState(), pin);
 
-      expect(message.CdtrPmtActvtnReq.PmtInf.CdtTrfTxInf.SplmtryData.Envlp.Doc.PyeeFinSvcsPrvdrComssn).toEqual({
+      expect(present.CdtrPmtActvtnReq.PmtInf.CdtTrfTxInf.SplmtryData.Envlp.Doc.PyeeFinSvcsPrvdrComssn).toEqual({
         Amt: { Amt: 2, Ccy: 'ZMW' },
       });
+      expect(absent.CdtrPmtActvtnReq.PmtInf.CdtTrfTxInf.SplmtryData.Envlp.Doc.PyeeFinSvcsPrvdrComssn).toEqual({
+        Amt: { Amt: 0, Ccy: 'ZMW' },
+      });
+    });
+
+    it("prefers the callback's own CdtrAgt extension key over the cached quote's payee fspId", () => {
+      const extension = [
+        ...quoteCallbackBody.extensionList.extension,
+        { key: 'CdtTrfTxInf.CdtrAgt.FinInstnId.Othr.Id', value: 'callback-fsp' },
+      ];
+      const message = buildPain013({ id: 'q-1', body: { ...quoteCallbackBody, extensionList: { extension } } }, cachedState(), pin);
+
+      expect(message.CdtrPmtActvtnReq.PmtInf.CdtTrfTxInf.CdtrAgt).toEqual({ FinInstnId: { ClrSysMmbId: { MmbId: 'callback-fsp' } } });
+    });
+
+    it("falls back to PPA's own pinned CreDtTm for ReqdExctnDt when the callback carries no GrpHdr.CreDtTm extension key", () => {
+      const extension = quoteCallbackBody.extensionList.extension.filter((entry) => entry.key !== 'GrpHdr.CreDtTm');
+      const message = buildPain013({ id: 'q-1', body: { ...quoteCallbackBody, extensionList: { extension } } }, cachedState(), pin);
+
+      expect(message.CdtrPmtActvtnReq.PmtInf.ReqdExctnDt).toEqual({ DtTm: '2025-10-13T13:14:08.386Z' });
+    });
+
+    it('degrades (empty identifiers, not invented ones) when no quote request was ever cached (R-32)', () => {
+      const message = buildPain013({ id: 'q-1', body: quoteCallbackBody }, baseState({}), pin);
+
+      expect(message.CdtrPmtActvtnReq.PmtInf.PmtInfId).toBe('');
+      expect(message.CdtrPmtActvtnReq.PmtInf.CdtTrfTxInf.PmtId.EndToEndId).toBe('');
+      expect(message.CdtrPmtActvtnReq.PmtInf.Dbtr.Nm).toBe('');
     });
   });
 

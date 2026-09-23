@@ -83,14 +83,31 @@ needed. Retry/circuit-breaker numeric defaults (attempts, backoff, failure
 threshold, reset interval) are still flagged placeholders, fully
 configurable via env, pending FSD Open Item #1/R-31's real confirmation.
 
-**Real, expected consequence of US-PPA-12 actually running:** this
-codebase's own pain.001/pain.013/pacs.008 field mapping isn't schema-complete
-yet (flagged under those stories' own Todos — `PmtMtd`/`ReqdAdvcTp`/etc. not
-yet mapped), so today's real traffic for those three message types
-dead-letters at the local-validation step rather than reaching TMS — the
-validator correctly surfacing an already-known gap, not a new bug. pacs.002
-(and pacs.008 when a real `ilpPacket`/cached quote leg are present) already
-validate and dispatch cleanly end to end.
+**Message mapping status:** four Tazama messages are built from a payment.
+All four — pacs.002, pacs.008, pain.001 and pain.013 — now validate and
+dispatch end to end, as of the cross-cutting "Complete the pain.001 /
+pain.013 Field Mapping" pass (see Todos), whose four open field-mapping
+questions were all settled by the FSD owner and implemented:
+
+- `EqvtAmt` for a quote with no FX leg: rather than defaulting it to a
+  fabricated rate of 1, a QUOTE trigger with no cached FX-quote state is
+  now discriminated as domestic and discarded before mapping —
+  `discriminateQuote` in `discrimination.service.ts`, mirroring
+  `discriminateTransfer`'s existing shape, counted by
+  `ppa_domestic_quote_discarded_total`.
+- `ChrgBr`: defaults to `SLEV` on pain.001 (the payee's stated value only
+  ever arrives later, on the callback); on pain.013 it uses the
+  callback's extension value when present, and also defaults to `SLEV`
+  when it's missing — but that case is logged and flagged degraded, since
+  a pain.013 lacking it is an anomaly, not the expected case pain.001 is.
+- `Dbtr.MddlNm` for a payer with no middle name, and the payee's
+  `MrchntClssfctnCd` when the quote carries none: both default to the
+  `BLANK` sentinel, matching the pattern already used elsewhere for an
+  absent name part.
+
+Every QUOTE request that carries a genuine FX leg now reaches TMS as
+pain.001 and pain.013 both; one with no FX leg is discarded, by design,
+not dead-lettered.
 
 ## Architecture
 
@@ -119,7 +136,9 @@ src/
 │   ├── discrimination.service.ts  # US-PPA-07: domestic vs. cross-border, silent discard
 │   ├── metrics.service.ts         # Prometheus counters/gauges (prom-client) - domestic-discard, local-validation-failed, circuit-breaker state
 │   ├── ilp.service.ts             # US-PPA-10: real ILP v4 packet decode (ilp-packet)
-│   ├── translation.service.ts     # US-PPA-08/09/10/11: pain.001/pain.013/pacs.008/pacs.002 field mapping + MsgId/CreDtTm pins
+│   ├── translation.service.ts     # US-PPA-10/11: pacs.008/pacs.002 field mapping + all four messages' MsgId/CreDtTm pins (re-exports the quote-stage builders)
+│   ├── quote-translation.service.ts # US-PPA-08/09: pain.001/pain.013 field mapping - the shared payer/payee/amount blocks + both builders
+│   ├── translation-helpers.ts     # Message-agnostic readers + party/account builders shared by both translation modules
 │   ├── validation.service.ts      # US-PPA-12: local validation against pinned Tazama ajv schemas + pacs.008 field-completeness check
 │   ├── auth.service.ts            # US-PPA-13: real bearer-token fetch against auth-service (POST /v1/auth/login), cached + proactively refreshed
 │   ├── circuit-breaker.service.ts # US-PPA-13: PPA->TMS circuit breaker state machine (closed/open/half-open)
@@ -233,34 +252,34 @@ All configuration is environment-driven (`src/config.ts`), resolved once at
 boot; a missing _required_ variable fails startup rather than failing at
 first use. Copy `.env.template` to `.env` and adjust for local development.
 
-| Variable                                      | Default                              | Purpose                                                                                            |
-| --------------------------------------------- | ------------------------------------ | -------------------------------------------------------------------------------------------------- |
-| `FUNCTION_NAME`                               | `payment-platform-adaptor`           | Logger service name                                                                                |
-| `NODE_ENV`                                    | `dev`                                | `dev`/`test`/`production` — gates `DOCS_INSECURE_HTTP`                                             |
-| `HOST` / `PORT`                               | `0.0.0.0` / `3002`                   | Bind address                                                                                       |
-| `LOG_LEVEL` / `LOG_PRETTY`                    | `info` / `false`                     | pino logging                                                                                       |
-| `MTLS_CERT_PATH`/`_KEY_PATH`                  | `certs/ppa-server.{crt,key}`         | PPA's own server certificate/key                                                                   |
-| `MTLS_CA_PATH`                                | `certs/mla-client-ca.crt`            | CA (or single leaf) MLA's client cert must chain to                                                |
-| `DOCS_INSECURE_HTTP`                          | `false`                              | **Dev only.** Serves plain HTTP, no mTLS on any route — refused outside `NODE_ENV=dev`. See below. |
-| `PG_HOST`/`PORT`/`USER`/`PASSWORD`/`DATABASE` | `localhost`/`5432`/`ppa`/`ppa`/`ppa` | Write-ahead/DLQ store (PostgreSQL)                                                                 |
-| `PG_SSL`                                      | `false`                              | Enable TLS to Postgres                                                                             |
-| `PG_POOL_MAX`                                 | `10`                                 | Connection pool size                                                                               |
-| `WRITE_AHEAD_MAX_ATTEMPTS`                    | `3`                                  | Startup sweep's auto-resume budget before dead-lettering                                           |
-| `CACHE_HOST`/`PORT`/`PASSWORD`/`DB`           | `localhost`/`6379`/-/`0`             | ValKey — correlation cache (US-PPA-05/06)                                                          |
-| `CACHE_CORRELATION_TTL_SECONDS`               | `300`                                | Correlation-state TTL (static default, not the FSD's real formula — see below)                     |
-| `CACHE_PARK_THRESHOLD_SECONDS`                | `30`                                 | US-PPA-16: park an in-progress leg when its ValKey TTL drops to/below this many seconds             |
-| `CACHE_PARK_SCAN_INTERVAL_MS`                 | `10000`                              | US-PPA-16: how often the TTL-expiry monitor scans for at-risk legs                                  |
-| `METRICS_HOST`/`METRICS_PORT`                 | `0.0.0.0`/`9464`                     | Prometheus scrape endpoint — separate listener, no mTLS                                            |
-| `TMS_BASE_URL`                                | `https://localhost:9443`             | US-PPA-13: Tazama TMS base URL PPA dispatches assembled messages to                                 |
-| `TMS_MTLS_CERT_PATH`/`_KEY_PATH`/`_CA_PATH`   | `certs/ppa-client.{crt,key}`/`certs/tms-server-ca.crt` | PPA's own *outbound* mTLS identity when calling TMS — a distinct trust domain from `MTLS_*` above (that's PPA's inbound server identity) |
-| `TMS_TIMEOUT_MS`                              | `5000`                               | Per-attempt request timeout                                                                        |
-| `TMS_RETRY_MAX_ATTEMPTS`/`_BASE_DELAY_MS`     | `3`/`1000`                           | PPA→TMS send retry/backoff — placeholder numbers pending FSD Open Item #1/R-31                      |
-| `TMS_BREAKER_FAILURE_THRESHOLD`/`_RESET_INTERVAL_MS` | `5`/`30000`                   | PPA→TMS circuit breaker trip threshold / half-open re-probe interval                                |
-| `TMS_AUTH_LOGIN_URL`/`_USERNAME`/`_PASSWORD`  | -                                     | auth-service login (FSD §6.6) — PPA's real bearer-token chain, not talking to Keycloak directly     |
-| `TMS_AUTH_FALLBACK_TTL_MS`                    | `300000`                             | Defensive-only fallback if the issued token's own `exp` claim can't be decoded                      |
-| `OPERATOR_HOST`/`OPERATOR_PORT`               | `0.0.0.0`/`3010`                     | US-PPA-15: operator-replay listener bind address — separate mTLS trust domain from both `MTLS_*` and `TMS_MTLS_*` |
-| `OPERATOR_MTLS_CERT_PATH`/`_KEY_PATH`/`_CA_PATH` | `certs/ppa-operator-server.{crt,key}`/`certs/operator-client-ca.crt` | Operator listener's own server identity + client-cert allow-list CA        |
-| `DLQ_RETENTION_DAYS`/`DLQ_PURGE_INTERVAL_MS`  | `90`/`86400000`                      | US-PPA-15 AC's 90-day DLQ retention — also governs `parked_correlation`'s retention (US-PPA-16), one policy for both |
+| Variable                                             | Default                                                              | Purpose                                                                                                                                  |
+| ---------------------------------------------------- | -------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------- |
+| `FUNCTION_NAME`                                      | `payment-platform-adaptor`                                           | Logger service name                                                                                                                      |
+| `NODE_ENV`                                           | `dev`                                                                | `dev`/`test`/`production` — gates `DOCS_INSECURE_HTTP`                                                                                   |
+| `HOST` / `PORT`                                      | `0.0.0.0` / `3002`                                                   | Bind address                                                                                                                             |
+| `LOG_LEVEL` / `LOG_PRETTY`                           | `info` / `false`                                                     | pino logging                                                                                                                             |
+| `MTLS_CERT_PATH`/`_KEY_PATH`                         | `certs/ppa-server.{crt,key}`                                         | PPA's own server certificate/key                                                                                                         |
+| `MTLS_CA_PATH`                                       | `certs/mla-client-ca.crt`                                            | CA (or single leaf) MLA's client cert must chain to                                                                                      |
+| `DOCS_INSECURE_HTTP`                                 | `false`                                                              | **Dev only.** Serves plain HTTP, no mTLS on any route — refused outside `NODE_ENV=dev`. See below.                                       |
+| `PG_HOST`/`PORT`/`USER`/`PASSWORD`/`DATABASE`        | `localhost`/`5432`/`ppa`/`ppa`/`ppa`                                 | Write-ahead/DLQ store (PostgreSQL)                                                                                                       |
+| `PG_SSL`                                             | `false`                                                              | Enable TLS to Postgres                                                                                                                   |
+| `PG_POOL_MAX`                                        | `10`                                                                 | Connection pool size                                                                                                                     |
+| `WRITE_AHEAD_MAX_ATTEMPTS`                           | `3`                                                                  | Startup sweep's auto-resume budget before dead-lettering                                                                                 |
+| `CACHE_HOST`/`PORT`/`PASSWORD`/`DB`                  | `localhost`/`6379`/-/`0`                                             | ValKey — correlation cache (US-PPA-05/06)                                                                                                |
+| `CACHE_CORRELATION_TTL_SECONDS`                      | `300`                                                                | Correlation-state TTL (static default, not the FSD's real formula — see below)                                                           |
+| `CACHE_PARK_THRESHOLD_SECONDS`                       | `30`                                                                 | US-PPA-16: park an in-progress leg when its ValKey TTL drops to/below this many seconds                                                  |
+| `CACHE_PARK_SCAN_INTERVAL_MS`                        | `10000`                                                              | US-PPA-16: how often the TTL-expiry monitor scans for at-risk legs                                                                       |
+| `METRICS_HOST`/`METRICS_PORT`                        | `0.0.0.0`/`9464`                                                     | Prometheus scrape endpoint — separate listener, no mTLS                                                                                  |
+| `TMS_BASE_URL`                                       | `https://localhost:9443`                                             | US-PPA-13: Tazama TMS base URL PPA dispatches assembled messages to                                                                      |
+| `TMS_MTLS_CERT_PATH`/`_KEY_PATH`/`_CA_PATH`          | `certs/ppa-client.{crt,key}`/`certs/tms-server-ca.crt`               | PPA's own _outbound_ mTLS identity when calling TMS — a distinct trust domain from `MTLS_*` above (that's PPA's inbound server identity) |
+| `TMS_TIMEOUT_MS`                                     | `5000`                                                               | Per-attempt request timeout                                                                                                              |
+| `TMS_RETRY_MAX_ATTEMPTS`/`_BASE_DELAY_MS`            | `3`/`1000`                                                           | PPA→TMS send retry/backoff — placeholder numbers pending FSD Open Item #1/R-31                                                           |
+| `TMS_BREAKER_FAILURE_THRESHOLD`/`_RESET_INTERVAL_MS` | `5`/`30000`                                                          | PPA→TMS circuit breaker trip threshold / half-open re-probe interval                                                                     |
+| `TMS_AUTH_LOGIN_URL`/`_USERNAME`/`_PASSWORD`         | -                                                                    | auth-service login (FSD §6.6) — PPA's real bearer-token chain, not talking to Keycloak directly                                          |
+| `TMS_AUTH_FALLBACK_TTL_MS`                           | `300000`                                                             | Defensive-only fallback if the issued token's own `exp` claim can't be decoded                                                           |
+| `OPERATOR_HOST`/`OPERATOR_PORT`                      | `0.0.0.0`/`3010`                                                     | US-PPA-15: operator-replay listener bind address — separate mTLS trust domain from both `MTLS_*` and `TMS_MTLS_*`                        |
+| `OPERATOR_MTLS_CERT_PATH`/`_KEY_PATH`/`_CA_PATH`     | `certs/ppa-operator-server.{crt,key}`/`certs/operator-client-ca.crt` | Operator listener's own server identity + client-cert allow-list CA                                                                      |
+| `DLQ_RETENTION_DAYS`/`DLQ_PURGE_INTERVAL_MS`         | `90`/`86400000`                                                      | US-PPA-15 AC's 90-day DLQ retention — also governs `parked_correlation`'s retention (US-PPA-16), one policy for both                     |
 
 ## Local Development
 
@@ -301,7 +320,7 @@ FSD §7 corridor capture (DRPP-GP-01) verbatim, the same fixtures
 (`clients/operator.ts`) carries a full Fastify route schema
 (`src/schemas/operator-routes.ts`) — real `params` validation, plus every
 response shape (`200`/`404`/`409`/`503`) documented in code. This listener
-is *not* on Swagger UI: it's mTLS-only with no `DOCS_INSECURE_HTTP` escape
+is _not_ on Swagger UI: it's mTLS-only with no `DOCS_INSECURE_HTTP` escape
 hatch (operators, not external integrators, are the audience), so a
 browsable page isn't the right fit the way it is for the MLA-facing ingress
 API — the schema file itself is the reference.
@@ -554,11 +573,11 @@ This story is what first surfaced the US-PPA-04 claim-ordering issue (see that s
 - [x] Generate and pin `GrpHdr.MsgId` (ULID, via the `ulid` package) + `GrpHdr.CreDtTm` at first assembly into the correlation cache (`TransactionState.pain001Pin`); reuse verbatim on retry, never regenerate (FSD §6.5.4) — `resolvePain001Pin`
 - [x] Same-step cache write: already satisfied by US-PPA-06's existing behaviour — `classifyCacheable` caches the QUOTE request's **whole body** under `state.quote` (not a curated subset), so payer identity/`transactionType`/`note` are already available to US-PPA-10 without new code
 - [ ] 🚩 R-13 (unconfirmed): `Amt.InstdAmt`'s correct source for `amountType: RECEIVE` is unconfirmed against the FSD. Implemented for the request's own `amount` field regardless of `amountType` for now (matches the SEND case verified against FSD §7); RECEIVE correctness unconfirmed, not guessed further
-- [ ] 🚩 Field-direction flag (new, unconfirmed): `EqvtAmt.CcyOfTrf`/`XchgRateInf.UnitCcy` are a best-effort ISO 20022 reading — no full worked pain.001 JSON sample exists in the FSD to verify direction against (unlike pacs.008's §7 sample). Worth confirming once US-PPA-12's real schema validation or a Tazama-side worked example is available. See `translation.service.ts`'s `buildEqvtAmt` doc comment
+- [x] ~~🚩 Field-direction flag (new, unconfirmed): `EqvtAmt.CcyOfTrf`/`XchgRateInf.UnitCcy` are a best-effort ISO 20022 reading — no full worked pain.001 JSON sample exists in the FSD to verify direction against (unlike pacs.008's §7 sample). Worth confirming once US-PPA-12's real schema validation or a Tazama-side worked example is available. See `translation.service.ts`'s `buildEqvtAmt` doc comment~~ — RESOLVED in the cross-cutting pain mapping pass: the FSD's validated worked sample settled it (`InstdAmt` = FX source, `EqvtAmt` = target, `UnitCcy` = source currency) - the mapper had it inverted
 - [x] Wired into `pipeline.service.ts`: the QUOTE-request branch calls `resolvePain001Pin` + `buildPain001`, then (as of US-PPA-12/13) local validation and the real TMS send
 - [x] Write tests (Jest) — `translation.service.test.ts`: full field mapping against FSD §7's worked example (DRPP-GP-01) with exact numbers, the MSISDN fallback, `MsgId`/`CreDtTm` pin-and-reuse-on-retry, FXQUOTE-callback-present vs. request-only vs. absent, and the FX-linkage-present-but-no-callback degraded/audit-log case
 - [x] RESOLVED (US-PPA-12/13): validation and send-to-TMS are now both wired in past this mapping - see those stories' own Todos. One real consequence: this message isn't schema-complete (next bullet), so today's real pain.001 output dead-letters at the validation step rather than reaching TMS - a genuine, already-known gap being surfaced correctly, not new breakage
-- [ ] 🚩 Not schema-complete (deliberate): `Pain001Message` (`src/interfaces/translation.ts`) only carries the fields this story's AC names. Tazama's real pain.001 schema requires more (`PmtMtd`, `ReqdAdvcTp`, `ReqdExctnDt`, `ChrgBr`, `PmtTpInf`, `RgltryRptg`, `SplmtryData`, full `DbtrAcct`/`DbtrAgt`/`CdtrAgt`/`CdtrAcct` identifiers, among others) — left out rather than filled with invented values; US-PPA-12's validation pass should surface the true remaining gap, not a guess made here
+- [x] ~~🚩 Not schema-complete (deliberate): `Pain001Message` (`src/interfaces/translation.ts`) only carries the fields this story's AC names. Tazama's real pain.001 schema requires more (`PmtMtd`, `ReqdAdvcTp`, `ReqdExctnDt`, `ChrgBr`, `PmtTpInf`, `RgltryRptg`, `SplmtryData`, full `DbtrAcct`/`DbtrAgt`/`CdtrAgt`/`CdtrAcct` identifiers, among others) — left out rather than filled with invented values; US-PPA-12's validation pass should surface the true remaining gap, not a guess made here~~ — RESOLVED in the cross-cutting pain mapping pass - only four decision-blocked fields remain, listed there
 
 **Addendum — `EqvtAmt` sources from the FXQUOTE callback, not the request.** The FX quote request (`POST /fxQuotes`) body carries `sourceAmount` but only the _currency_ of `targetAmount` — the agreed amount on both sides is only known once the FXP responds (FSD §7: "targetAmount has no amount yet; only the currency is known at request time"). `buildEqvtAmt` reads `state.fxQuoteCallback`, not `state.fxQuote`, for that reason — using the request alone would either omit `EqvtAmt` (undercounting genuine FX cases) or, worse, silently produce a `targetAmount` of zero.
 
@@ -608,7 +627,7 @@ This story is what first surfaced the US-PPA-04 claim-ordering issue (see that s
 - [x] Implemented the pacs.008 field-completeness regression check (R-35) — `checkPacs008Completeness`: `PmtId.EndToEndId`/`Dbtr.Nm`/`Cdtr.Nm`/`DbtrAcct.Nm`/`CdtrAcct.Nm` all non-empty (schema validation only confirms the properties exist, not that they hold a real value — this codebase's own empty-string-degraded-default would otherwise sail through unnoticed)
 - [x] Wired the failure path into `pipeline.service.ts` — a validation or completeness failure is a genuine, immediate dead-letter (`markWriteAheadFailed`, `LOCAL_VALIDATION_FAILED`), not a retry candidate: the same pinned-schema failure would repeat identically on every sweep retry. Reused the write-ahead store's existing DLQ path (`write-ahead.service.ts` already _is_ the write-ahead/DLQ store) rather than building a new one. "Raises an alert" (AC) is a dedicated Prometheus counter, `ppa_local_validation_failed_total`, labeled by message type — same shape as US-PPA-07's domestic-discard counter
 - [x] Write tests (Jest) — `validation.service.test.ts`: each of the four message types against a hand-verified fully-schema-complete fixture (happy path, confirmed against the real compiled validators before being written as a test), the pacs.008 field-completeness check against both a complete and a degraded (no `ilpPacket`) output; `pipeline.service.test.ts`: the schema-failure dead-letter path for pain.001/pain.013/pacs.008, and a dedicated completeness-only-failure case (schema-valid, but `EndToEndId`/`Cdtr.Nm`/`CdtrAcct.Nm` empty)
-- [ ] 🚩 REAL, EXPECTED CONSEQUENCE: this codebase's own pain.001/pain.013/pacs.008 mapping is not schema-complete yet (already flagged under US-PPA-08/09/10's own Todos — `PmtMtd`/`ReqdAdvcTp`/`ReqdExctnDt`/`RgltryRptg`/`SplmtryData`/etc. not yet mapped), so today's real traffic dead-letters at this step for those three message types until that mapping gap closes — this is the validator correctly surfacing an existing gap, not a bug introduced here. pacs.002 and pacs.008 (when a real `ilpPacket`/cached quote leg are present) already validate cleanly
+- [x] ~~🚩 REAL, EXPECTED CONSEQUENCE: this codebase's own pain.001/pain.013/pacs.008 mapping is not schema-complete yet (already flagged under US-PPA-08/09/10's own Todos — `PmtMtd`/`ReqdAdvcTp`/`ReqdExctnDt`/`RgltryRptg`/`SplmtryData`/etc. not yet mapped), so today's real traffic dead-letters at this step for those three message types until that mapping gap closes — this is the validator correctly surfacing an existing gap, not a bug introduced here. pacs.002 and pacs.008 (when a real `ilpPacket`/cached quote leg are present) already validate cleanly~~ — largely resolved in the cross-cutting pain mapping pass: pacs.008/pacs.002/pain.013 now validate and dispatch; pain.001 remains blocked on four open FSD-owner questions
 - [ ] 🚩 DEFERRED: no DLQ client beyond the existing write-ahead-store `failed` status exists (nothing separately pages/alerts beyond the new Prometheus counter) — reusing the existing store was a deliberate choice (see above), not an oversight, but a dedicated alerting integration is still out of scope for this pass
 
 ### US-PPA-13 — Send Validated Messages to Tazama TMS
@@ -688,16 +707,33 @@ A real gap found while designing this, confirmed with you before implementing: e
 
 #### Addendum — A Real Data-Integrity Bug Found in Review: `write_ahead` Keyed by `id` Alone Let Request and Callback Silently Overwrite Each Other
 
-While reviewing this story with you, `heldFulfilId`'s own doc comment turned out to be describing a bug bigger than the one story it was built to work around: **every** event type's request and callback share the same envelope `id` (confirmed against real fixtures - QUOTE, FXQUOTE, TRANSFER, FXTRANSFER all do this), and `write_ahead` keyed on `id` alone meant whichever leg's `writeAhead()` call landed second silently overwrote the first leg's `envelope` column - while `status`/`error` stayed whatever the first leg had already written. Traced through concretely: if a prepare's own processing is still in flight when its callback's `writeAhead()` lands (a real race, seconds apart, not a contrived one - the same class of race this story already treats as expected traffic), and the prepare then fails, the row ends up holding the *callback's* envelope with the *prepare's* error - a genuinely corrupted record. Two concrete consequences, not just a documentation nit: an operator replay of that "failed" entry silently reprocesses the wrong envelope, and a crash before either leg finishes loses the first leg's content entirely (the startup sweep resumes whatever envelope was written last).
+While reviewing this story with you, `heldFulfilId`'s own doc comment turned out to be describing a bug bigger than the one story it was built to work around: **every** event type's request and callback share the same envelope `id` (confirmed against real fixtures - QUOTE, FXQUOTE, TRANSFER, FXTRANSFER all do this), and `write_ahead` keyed on `id` alone meant whichever leg's `writeAhead()` call landed second silently overwrote the first leg's `envelope` column - while `status`/`error` stayed whatever the first leg had already written. Traced through concretely: if a prepare's own processing is still in flight when its callback's `writeAhead()` lands (a real race, seconds apart, not a contrived one - the same class of race this story already treats as expected traffic), and the prepare then fails, the row ends up holding the _callback's_ envelope with the _prepare's_ error - a genuinely corrupted record. Two concrete consequences, not just a documentation nit: an operator replay of that "failed" entry silently reprocesses the wrong envelope, and a crash before either leg finishes loses the first leg's content entirely (the startup sweep resumes whatever envelope was written last).
 
 **Fix:** `write_ahead`'s primary key is now the composite `(id, msg_type)`, not `id` alone - every acked event gets its own row, matching the precedent US-PPA-04's own `{id}:{isoMessageType}` idempotency key already set for the identical reason. This is a breaking schema change for any pre-existing local/dev database (drop and let it recreate - this codebase has never shipped against a real one).
 
 - [x] Changed `write_ahead`'s `PRIMARY KEY` to `(id, msg_type)` (`schemas/write-ahead.ts`)
 - [x] Threaded `msgType` through every write-ahead function that addresses a row: `writeAhead` (conflict target), `resolveWriteAhead`, `markWriteAheadFailed`, `getWriteAheadEntry`, `sweepOne`/`incrementAttempts`, `replayWriteAhead` - and every call site across `pipeline.service.ts`, `dispatch.service.ts`, `discrimination.service.ts` (`discriminateTransfer` gained the same parameter)
 - [x] **Deleted the entire held-fulfil workaround** (`heldFulfilId`/`parkHeldFulfil`/`getHeldFulfil`/`deleteHeldFulfil`) - no longer needed, since a dead-lettered fulfil now already lives at its own `{id, 'callback'}` row that nothing else can touch. `reconcileHeldFulfil` now looks that row up directly (`getWriteAheadEntry(anchor, 'callback')`) instead of a synthetic id
-- [x] This also closed a second, smaller gap found in the same review pass: the old `reconcileHeldFulfil` deleted the held row *before* reprocessing it, leaving a crash window where the fulfil's content existed nowhere durably. With no separate held row to delete, that window doesn't exist any more either - `processEnvelope` settles the fulfil's own row directly
+- [x] This also closed a second, smaller gap found in the same review pass: the old `reconcileHeldFulfil` deleted the held row _before_ reprocessing it, leaving a crash window where the fulfil's content existed nowhere durably. With no separate held row to delete, that window doesn't exist any more either - `processEnvelope` settles the fulfil's own row directly
 - [x] Operator-replay API is now `POST /dlq/:id/:msgType/replay` (was `POST /dlq/:id/replay`) - `id` alone no longer identifies a unique row. Confirmed with you before implementing, since this changes an external-facing contract
 - [x] Updated every affected test (`write-ahead.service.test.ts`, `operator.test.ts`, `dispatch.service.test.ts`, `discrimination.service.test.ts`, `pipeline.service.test.ts`) and added new coverage specifically for the fix: the callback leg gets its own row independent of the request leg's writes, `getWriteAheadEntry`/replay distinguish the two rows for the same id, and an operator replaying one leg never touches the other's row
+
+### Cross-cutting — Complete the pain.001 / pain.013 Field Mapping (closes the US-PPA-08/09/12 "not schema-complete" gap)
+
+Before this pass, real QUOTE traffic dead-lettered at local validation for both messages (pain.001 emitted ~12 of ~60 schema-required leaves, pain.013 ~5 of ~55) - flagged under US-PPA-08/09/12 as "deliberate/expected" and not escalated, which understated it: two of the four Tazama messages could not be sent at all, and the live checks only ever sent a pacs.002 (which validates), so nothing exposed it. Every missing field has a documented source or default in the FSD's field-mapping reference; this pass closed everything that didn't need a stakeholder decision.
+
+- [x] Fixed the `InstdAmt`/`EqvtAmt` direction on pain.001 to match the validated worked sample (`InstdAmt` = FX source amount, `EqvtAmt.Amt` = target, `CcyOfTrf` = target currency, `XchgRateInf.UnitCcy` = source currency, rate = `InstdAmt ÷ EqvtAmt`) - the mapper had these inverted; also makes pain.001 consistent with pacs.008's own `InstdAmt`. Supersedes R-13 for the FX case
+- [x] Completed pain.001 and pain.013 (payer/payee blocks, accounts, agents, dates, `PmtTpInf`, `Purp`, `RgltryRptg`, `RmtInf`, supplementary data, root `InitgPty`) from the quote request + the FSD's documented constants. `buildPain013` gained `state` (the cached quote request holds the payer/payee/`quoteId`/`transactionId`); `PyeeFinSvcsPrvdrComssn` defaults to 0 (schema-required)
+- [x] Split the quote-stage builders into `quote-translation.service.ts` and the shared readers/party builders into `translation-helpers.ts` - `translation.service.ts` had hit the project's file-length cap; `translation.service.ts` re-exports `buildPain001`/`buildPain013` so existing imports are unchanged. Also collapsed a duplicated FX-pair read (`readFxPair`) shared by pacs.008 and the quote messages
+- [x] Added the pain.001/pain.013 counterpart of R-35 (`checkPain001Completeness`/`checkPain013Completeness`): empty-string identity fields satisfy Tazama's `type: string`, so a pain.013 with no cached quote request (R-32) would otherwise pass schema validation and be sent with blank payer/payee identity - now dead-lettered (`LOCAL_VALIDATION_FAILED`, "field-completeness check failed - empty: ..."). `handlePacs008` shares the same helper, behaviour unchanged
+- [x] Tests: the "currently built output is rejected" cases became real assertions - pain.013 validates end to end with nothing stripped; pain.001's only remaining rejection is exactly the decision-blocked fields, and supplying `ChrgBr` alone makes it validate (proving nothing else is missing); a pipeline test drives a real FSD §7 QUOTE callback all the way to `completed` (first pain message to reach TMS)
+- [x] **RESOLVED** - all four items below were put to the FSD owner and answered; all four are now implemented and covered by tests:
+  1. **`EqvtAmt` for a quote with no FX leg** (schema-required vs FSD §6.4.6's "expected absent", also blocked pain.013) - FSD owner chose discard-before-mapping over defaulting the rate to 1 ("would not be accurate"). A QUOTE trigger with no cached FX-quote state is now discriminated as domestic and discarded before mapping is ever attempted - `discriminateQuote` (`discrimination.service.ts`), mirroring `discriminateTransfer`'s existing shape (same no-retry-on-cache-miss caveat), wired into `pipeline.service.ts`'s `processEnvelope` right alongside the existing TRANSFER discrimination, counted separately (`ppa_domestic_quote_discarded_total`). Note `discriminateQuote` takes the anchor and the envelope id as two separate parameters (unlike `discriminateTransfer`'s one) - for QUOTE these are genuinely different values (`transactionId` vs `quoteId`), unlike TRANSFER where they're the same by definition; an initial implementation missed this and resolved the wrong write-ahead row, caught in review and fixed, with a regression test locking it in
+  2. **`ChrgBr` default** on pain.001 and on pain.013 when the callback lacks the extension key - FSD owner confirmed `SLEV` as the pain.001 default, and for pain.013's fallback chose `SLEV` _and_ flagged degraded ("would give additional context") over a silent fallback. pain.001 always sends `SLEV` (the payee's stated value only ever arrives later, on the callback); pain.013 uses the callback's extension value when present, defaulting to `SLEV` with a logged degraded warning when it's missing
+  3. **`Dbtr.MddlNm`** when the payer has no middle name - FSD owner: "Blank is fine." Defaults to the `BLANK` sentinel, matching the pattern already used elsewhere for an absent name part
+  4. **`Cdtr.MrchntClssfctnCd`** when the quote's payee has no `merchantClassificationCode` - extended from item 3 by the same "Blank is fine" reasoning (flagged to the FSD owner as an assumption, not separately asked); also defaults to `BLANK`
+
+  Small choices made without asking, still easy to revisit: `ReqdExctnDt.DtTm` on pain.013 falls back to PPA's own pinned `CreDtTm` if the callback lacks `GrpHdr.CreDtTm`; `DbtrFinSvcsPrvdrFees.Ccy` uses the request amount's currency; a payer with no date of birth gets pacs.008's `1900-01-01` sentinel
 
 ## Scripts
 

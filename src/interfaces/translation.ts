@@ -1,14 +1,37 @@
 /**
+ * Shared shapes for the two quote-stage messages (pain.001 / pain.013) -
+ * both carry the same party/account/agent blocks (the FSD's field-mapping
+ * reference: "both messages carry the same party and account blocks").
+ */
+interface IsoAgent {
+  FinInstnId: { ClrSysMmbId: { MmbId: string } };
+}
+interface IsoAmount {
+  Amt: { Amt: number; Ccy: string };
+}
+
+/**
+ * `MrchntClssfctnCd`/name parts are optional here, not because Tazama's
+ * schema allows that (it doesn't) but because a quote may genuinely not
+ * carry them and the FSD gives no default for that case yet - omitted
+ * rather than guessed, so local validation dead-letters visibly instead of
+ * silently sending an invented value (see README's "Complete the pain.001 /
+ * pain.013 Field Mapping" open questions).
+ */
+interface QuoteNameParts {
+  /** `BLANK` when the source carries no first/middle/last name (FSD-owner-confirmed default). */
+  FrstNm: string;
+  MddlNm: string;
+  LastNm: string;
+  /** `BLANK` when the quote's payee carries no `merchantClassificationCode` - no rule confirmed yet (README open question). */
+  MrchntClssfctnCd: string;
+}
+
+/**
  * pain.001.001.11 output (US-PPA-08, FSD §6.5's mapping table). Shaped to
- * Tazama's actual pain.001 interface nesting (`CstmrCdtTrfInitn.GrpHdr`,
- * `.PmtInf`, `.PmtInf.CdtTrfTxInf`) so this isn't restructured again once
- * US-PPA-12 wires real schema validation - but only the fields this story's
- * AC actually names are populated. Tazama's schema requires more than that
- * (`PmtMtd`, `ReqdAdvcTp`, `ReqdExctnDt`, `ChrgBr`, `PmtTpInf`, `RgltryRptg`,
- * `SplmtryData`, full `DbtrAcct`/`DbtrAgt`/`CdtrAgt`/`CdtrAcct` identifiers,
- * among others) - those are intentionally left out rather than filled with
- * invented values; US-PPA-12's validation pass is what should surface the
- * true remaining gap, not a guess made here.
+ * Tazama's real pain.001 interface and mapped field-for-field against the
+ * FSD's field-mapping reference (every schema-required leaf either has a
+ * source, an FSD-owner-confirmed default, or a documented constant.
  */
 export interface Pain001Message {
   TxTp: 'pain.001.001.11';
@@ -17,35 +40,70 @@ export interface Pain001Message {
       /** ULID, pinned at first assembly and reused verbatim on retry (FSD §6.5.4). */
       MsgId: string;
       CreDtTm: string;
-      InitgPty: Pain001Party;
+      // eslint-disable-next-line @typescript-eslint/no-magic-numbers -- a type-level literal (always exactly 1), not a runtime magic number
+      NbOfTxs: 1;
+      /** Mirror of `PmtInf.Dbtr` while the initiator is the payer. */
+      InitgPty: Pacs008Party;
     };
     PmtInf: {
-      /** quoteId. */
+      /** quoteId (not `PmtId` - pain.001 has no `InstrId`, R-20). */
       PmtInfId: string;
-      Dbtr: Pain001Party;
+      PmtMtd: 'TRA';
+      ReqdAdvcTp: { DbtAdvc: { Cd: 'ADWD'; Prtry: 'Advice with transaction details' } };
+      /** Date part / full timestamp of the quote's `expiration`. */
+      ReqdExctnDt: { Dt: string; DtTm: string };
+      Dbtr: Pacs008Party;
+      DbtrAcct: Pacs008Account;
+      DbtrAgt: IsoAgent;
       CdtTrfTxInf: {
         PmtId: {
           /** transactionId. No `InstrId` on this message (R-20) - `PmtId` here carries `EndToEndId` only. */
           EndToEndId: string;
         };
+        /** `scenario initiatorType`, e.g. `TRANSFER CONSUMER`. */
+        PmtTpInf: { CtgyPurp: { Prtry: string } };
         Amt: {
-          InstdAmt: { Amt: { Amt: number; Ccy: string } };
-          /** Present only when a cached FX quote exists - absent is expected for a domestic-currency quote, not degraded. */
+          /** FX source amount when an agreed FX quote is cached, else the request's own `amount`. */
+          InstdAmt: IsoAmount;
+          /** Present only when a cached FX-quote callback exists - see README's open question on quotes with no FX leg. */
           EqvtAmt?: {
             Amt: { Amt: number; Ccy: string };
             CcyOfTrf: string;
             XchgRateInf?: { UnitCcy: string; XchgRate: number };
           };
         };
-        Cdtr: { Nm: string };
+        /** Always `SLEV` - the payee's own charge-bearer value only exists on the callback, never on the request (FSD-owner-confirmed). */
+        ChrgBr: string;
+        CdtrAgt: IsoAgent;
+        Cdtr: Pacs008Party;
+        CdtrAcct: Pacs008Account;
+        Purp?: { Cd: string };
+        RgltryRptg: { Dtls: { Tp: 'BALANCE OF PAYMENTS'; Cd: '100' } };
+        RmtInf?: { Ustrd: string };
+        SplmtryData: {
+          Envlp: {
+            Doc: {
+              Dbtr: QuoteNameParts;
+              Cdtr: QuoteNameParts;
+              DbtrFinSvcsPrvdrFees: { Ccy: string; Amt: number };
+              Xprtn?: string;
+            };
+          };
+        };
+      };
+    };
+    SplmtryData: {
+      Envlp: {
+        Doc: {
+          InitgPty: {
+            InitrTp?: string;
+            /** Sentinel `{Lat:"0", Long:"0"}` per FSD §6.5.1 - no real geolocation source exists. */
+            Glctn: { Lat: '0'; Long: '0' };
+          };
+        };
       };
     };
   };
-}
-
-interface Pain001Party {
-  Nm: string;
-  Id?: { PrvtId: { DtAndPlcOfBirth: { BirthDt: string } } };
 }
 
 /**
@@ -131,9 +189,11 @@ interface Pacs008Account {
 
 /**
  * pain.013.001.09 output (US-PPA-09, FSD §6.5's mapping table) - same
- * AC-named-fields-only scoping as `Pain001Message` above, shaped to
- * Tazama's real nesting (`CdtrPmtActvtnReq.GrpHdr`, `.PmtInf`,
- * `.PmtInf.CdtTrfTxInf`).
+ * shared blocks as `Pain001Message`, built from the quote callback plus the
+ * cached quote request. Differences from pain.001 (per the FSD's field-
+ * mapping reference): `XpryDt` (required here only), `ReqdExctnDt` carries
+ * `DtTm` only, no `RmtInf`, no `XchgRateInf` (stripped silently if sent),
+ * payee-side amounts in `SplmtryData`, no `InitrTp`.
  */
 export interface Pain013Message {
   TxTp: 'pain.013.001.09';
@@ -142,29 +202,50 @@ export interface Pain013Message {
       /** ULID, PPA-generated - never copied from the callback's `extensionList`, even when present (deliberate deviation from the Mojaloop reference mapping). */
       MsgId: string;
       CreDtTm: string;
+      // eslint-disable-next-line @typescript-eslint/no-magic-numbers -- a type-level literal (always exactly 1), not a runtime magic number
+      NbOfTxs: 1;
+      InitgPty: Pacs008Party;
     };
     PmtInf: {
+      /** The cached quote request's `quoteId` - same value as on the pain.001. */
+      PmtInfId: string;
+      PmtMtd: 'TRA';
+      ReqdAdvcTp: { DbtAdvc: { Cd: 'ADWD'; Prtry: 'Advice with transaction details' } };
+      /** Callback `extensionList[GrpHdr.CreDtTm]`, else PPA's own pinned `CreDtTm`. */
+      ReqdExctnDt: { DtTm: string };
       /** Quote `expiration`. */
       XpryDt: { DtTm: string };
+      Dbtr: Pacs008Party;
+      DbtrAcct: Pacs008Account;
+      DbtrAgt: IsoAgent;
       CdtTrfTxInf: {
-        /**
-         * Only present when the callback's `extensionList` carries a
-         * `CdtTrfTxInf.ChrgBr` extension key - not a native FSPIOP quote-
-         * callback field. Absent rather than defaulted when the key isn't
-         * there (see `resolveChrgBr`'s doc comment).
-         */
-        ChrgBr?: string;
+        PmtId: { EndToEndId: string };
+        PmtTpInf: { CtgyPurp: { Prtry: string } };
+        Amt: {
+          InstdAmt: IsoAmount;
+          /** No `XchgRateInf` on pain.013 - the element doesn't exist here, a rate sent is silently stripped. */
+          EqvtAmt?: { Amt: { Amt: number; Ccy: string }; CcyOfTrf: string };
+        };
+        /** The callback's own `CdtTrfTxInf.ChrgBr` extension key, or `SLEV` (FSD-owner-confirmed default, logged as degraded) when absent. */
+        ChrgBr: string;
+        CdtrAgt: IsoAgent;
+        Cdtr: Pacs008Party;
+        CdtrAcct: Pacs008Account;
+        Purp?: { Cd: string };
+        RgltryRptg: { Dtls: { Tp: 'BALANCE OF PAYMENTS'; Cd: '100' } };
         SplmtryData: {
           Envlp: {
             Doc: {
-              PyeeRcvAmt: { Amt: { Amt: number; Ccy: string } };
-              PyeeFinSvcsPrvdrFee: { Amt: { Amt: number; Ccy: string } };
-              PyeeFinSvcsPrvdrComssn?: { Amt: { Amt: number; Ccy: string } };
+              PyeeRcvAmt: IsoAmount;
+              PyeeFinSvcsPrvdrFee: IsoAmount;
+              /** Schema-required - defaults to zero (in `PyeeRcvAmt`'s currency) when the callback carries no `payeeFspCommission`. */
+              PyeeFinSvcsPrvdrComssn: IsoAmount;
             };
           };
         };
       };
     };
+    SplmtryData: { Envlp: { Doc: { InitgPty: { Glctn: { Lat: '0'; Long: '0' } } } } };
   };
 }
 

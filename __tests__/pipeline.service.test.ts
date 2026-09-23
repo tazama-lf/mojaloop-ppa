@@ -114,20 +114,21 @@ describe('pipeline.service', () => {
     expect(await errorOf('transfer-crossborder-1', 'request')).toMatchObject({ code: 'LOCAL_VALIDATION_FAILED' });
   });
 
-  it("dead-letters a QUOTE-request trigger whose assembled pain.001 fails local schema validation (US-PPA-12) - today's real, already-documented gap", async () => {
+  it('resolves the entry for a domestic QUOTE-request trigger without reaching pain.001 mapping (FSD-owner-confirmed: EqvtAmt is not schema-buildable for a quote with no FX leg)', async () => {
     const envelope = baseEnvelope({ id: 'quote-trigger-1', body: { transactionId: 'anchor-trigger-1' } });
     await writeAhead(envelope);
 
     await expect(processEnvelope(envelope)).resolves.toBeUndefined();
-    expect(await statusOf('quote-trigger-1', 'request')).toBe('failed');
-    expect(await errorOf('quote-trigger-1', 'request')).toMatchObject({ code: 'LOCAL_VALIDATION_FAILED' });
+    expect(await statusOf('quote-trigger-1', 'request')).toBe('completed');
   });
 
-  it("dead-letters a QUOTE-callback trigger whose assembled pain.013 fails local schema validation (US-PPA-12) - today's real, already-documented gap", async () => {
-    // The QUOTE callback can't resolve its own anchor - it needs the id-map the request leg writes.
+  it("resolves the entry for a domestic QUOTE-callback trigger the same way, once its anchor resolves via the request leg's id-map", async () => {
+    // The QUOTE callback can't resolve its own anchor - it needs the id-map the request leg writes,
+    // even though that request leg is itself discarded as domestic (discriminateQuote runs after correlateEvent).
     const request = baseEnvelope({ id: 'quote-cb-1', body: { transactionId: 'anchor-cb-1' } });
     await writeAhead(request);
-    await processEnvelope(request).catch(() => {});
+    await processEnvelope(request);
+    expect(await statusOf('quote-cb-1', 'request')).toBe('completed');
 
     const callback = baseEnvelope({
       id: 'quote-cb-1',
@@ -137,8 +138,7 @@ describe('pipeline.service', () => {
     await writeAhead(callback);
 
     await expect(processEnvelope(callback)).resolves.toBeUndefined();
-    expect(await statusOf('quote-cb-1', 'callback')).toBe('failed');
-    expect(await errorOf('quote-cb-1', 'callback')).toMatchObject({ code: 'LOCAL_VALIDATION_FAILED' });
+    expect(await statusOf('quote-cb-1', 'callback')).toBe('completed');
   });
 
   it('reaches pacs.002 assembly for a cross-border TRANSFER callback trigger, passes validation, and dispatches to TMS (US-PPA-11/12/13)', async () => {
@@ -296,6 +296,22 @@ describe('pipeline.service', () => {
     // send, and the fulfil's own reconciled pacs.002 send.
     expect(await statusOf(anchor, 'request')).toBe('completed');
     expect(await statusOf(anchor, 'callback')).toBe('completed');
+  });
+
+  it('dispatches a real cross-border QUOTE - both pain.001 and pain.013 - to TMS end to end, real FSD §7 fixtures', async () => {
+    // Real corridor order: the FX quote (msgs 06/07) precedes the quote request (msg 10) - cache it first,
+    // same as production traffic, so pain.001's own EqvtAmt is buildable without racing discriminateQuote's
+    // own no-retry cache check (see its doc comment - a genuine, not-yet-solved race if the order were reversed).
+    await writeAhead(fxQuoteCallbackExample);
+    await processEnvelope(fxQuoteCallbackExample);
+
+    await writeAhead(quoteRequestExample);
+    await processEnvelope(quoteRequestExample);
+    expect(await statusOf(quoteRequestExample.id, 'request')).toBe('completed');
+
+    await writeAhead(quoteCallbackExample);
+    await processEnvelope(quoteCallbackExample);
+    expect(await statusOf(quoteCallbackExample.id, 'callback')).toBe('completed');
   });
 
   it('dead-letters a schema-valid pacs.008 that fails the R-35 field-completeness check (no ilpPacket - EndToEndId/Cdtr.Nm/CdtrAcct.Nm empty)', async () => {

@@ -95,3 +95,31 @@ const PACS008_IDENTITY_FIELDS: ReadonlyArray<{ name: string; read: (message: Pac
 export function checkPacs008Completeness(message: Pacs008Message): string[] {
   return PACS008_IDENTITY_FIELDS.filter((field) => field.read(message) === '').map((field) => field.name);
 }
+
+/**
+ * The pain.001/pain.013 counterpart of R-35: both messages carry the same
+ * `PmtInf` identity blocks, and Tazama's schema only checks each is a
+ * string, so an empty-string degraded default (e.g. no cached quote request
+ * on a pain.013, R-32) would otherwise sail through validation and be sent
+ * with blank payer/payee identity. Returns the list of empty fields; `[]`
+ * means complete.
+ */
+type QuotePmtInf = Pain001Message['CstmrCdtTrfInitn']['PmtInf'] | Pain013Message['CdtrPmtActvtnReq']['PmtInf'];
+
+const QUOTE_IDENTITY_FIELDS: ReadonlyArray<{ name: string; read: (pmtInf: QuotePmtInf) => string }> = [
+  { name: 'PmtInfId', read: (pmtInf) => pmtInf.PmtInfId },
+  { name: 'PmtId.EndToEndId', read: (pmtInf) => pmtInf.CdtTrfTxInf.PmtId.EndToEndId },
+  { name: 'Dbtr.Nm', read: (pmtInf) => pmtInf.Dbtr.Nm },
+  { name: 'Cdtr.Nm', read: (pmtInf) => pmtInf.CdtTrfTxInf.Cdtr.Nm },
+  { name: 'DbtrAcct.Nm', read: (pmtInf) => pmtInf.DbtrAcct.Nm },
+  { name: 'CdtrAcct.Nm', read: (pmtInf) => pmtInf.CdtTrfTxInf.CdtrAcct.Nm },
+  { name: 'DbtrAgt.MmbId', read: (pmtInf) => pmtInf.DbtrAgt.FinInstnId.ClrSysMmbId.MmbId },
+  { name: 'CdtrAgt.MmbId', read: (pmtInf) => pmtInf.CdtTrfTxInf.CdtrAgt.FinInstnId.ClrSysMmbId.MmbId },
+];
+
+const emptyQuoteFields = (pmtInf: QuotePmtInf): string[] =>
+  QUOTE_IDENTITY_FIELDS.filter((field) => field.read(pmtInf) === '').map((field) => field.name);
+
+export const checkPain001Completeness = (message: Pain001Message): string[] => emptyQuoteFields(message.CstmrCdtTrfInitn.PmtInf);
+
+export const checkPain013Completeness = (message: Pain013Message): string[] => emptyQuoteFields(message.CdtrPmtActvtnReq.PmtInf);
