@@ -52,13 +52,8 @@
             "method": "GET",
             "url": {
               "raw": "{{ppaBaseUrl}}/health/live",
-              "host": [
-                "{{ppaBaseUrl}}"
-              ],
-              "path": [
-                "health",
-                "live"
-              ]
+              "host": ["{{ppaBaseUrl}}"],
+              "path": ["health", "live"]
             }
           }
         },
@@ -68,13 +63,8 @@
             "method": "GET",
             "url": {
               "raw": "{{ppaBaseUrl}}/health/ready",
-              "host": [
-                "{{ppaBaseUrl}}"
-              ],
-              "path": [
-                "health",
-                "ready"
-              ]
+              "host": ["{{ppaBaseUrl}}"],
+              "path": ["health", "ready"]
             }
           }
         }
@@ -99,12 +89,8 @@
             },
             "url": {
               "raw": "{{ppaBaseUrl}}/QUOTES",
-              "host": [
-                "{{ppaBaseUrl}}"
-              ],
-              "path": [
-                "QUOTES"
-              ]
+              "host": ["{{ppaBaseUrl}}"],
+              "path": ["QUOTES"]
             }
           }
         },
@@ -124,12 +110,8 @@
             },
             "url": {
               "raw": "{{ppaBaseUrl}}/QUOTES",
-              "host": [
-                "{{ppaBaseUrl}}"
-              ],
-              "path": [
-                "QUOTES"
-              ]
+              "host": ["{{ppaBaseUrl}}"],
+              "path": ["QUOTES"]
             }
           }
         },
@@ -149,12 +131,8 @@
             },
             "url": {
               "raw": "{{ppaBaseUrl}}/FXQUOTES",
-              "host": [
-                "{{ppaBaseUrl}}"
-              ],
-              "path": [
-                "FXQUOTES"
-              ]
+              "host": ["{{ppaBaseUrl}}"],
+              "path": ["FXQUOTES"]
             }
           }
         },
@@ -174,12 +152,8 @@
             },
             "url": {
               "raw": "{{ppaBaseUrl}}/FXQUOTES",
-              "host": [
-                "{{ppaBaseUrl}}"
-              ],
-              "path": [
-                "FXQUOTES"
-              ]
+              "host": ["{{ppaBaseUrl}}"],
+              "path": ["FXQUOTES"]
             }
           }
         },
@@ -199,12 +173,8 @@
             },
             "url": {
               "raw": "{{ppaBaseUrl}}/TRANSFERS",
-              "host": [
-                "{{ppaBaseUrl}}"
-              ],
-              "path": [
-                "TRANSFERS"
-              ]
+              "host": ["{{ppaBaseUrl}}"],
+              "path": ["TRANSFERS"]
             }
           }
         },
@@ -224,12 +194,8 @@
             },
             "url": {
               "raw": "{{ppaBaseUrl}}/TRANSFERS",
-              "host": [
-                "{{ppaBaseUrl}}"
-              ],
-              "path": [
-                "TRANSFERS"
-              ]
+              "host": ["{{ppaBaseUrl}}"],
+              "path": ["TRANSFERS"]
             }
           }
         },
@@ -249,12 +215,8 @@
             },
             "url": {
               "raw": "{{ppaBaseUrl}}/FXTRANSFERS",
-              "host": [
-                "{{ppaBaseUrl}}"
-              ],
-              "path": [
-                "FXTRANSFERS"
-              ]
+              "host": ["{{ppaBaseUrl}}"],
+              "path": ["FXTRANSFERS"]
             }
           }
         },
@@ -274,12 +236,8 @@
             },
             "url": {
               "raw": "{{ppaBaseUrl}}/FXTRANSFERS",
-              "host": [
-                "{{ppaBaseUrl}}"
-              ],
-              "path": [
-                "FXTRANSFERS"
-              ]
+              "host": ["{{ppaBaseUrl}}"],
+              "path": ["FXTRANSFERS"]
             }
           }
         }
@@ -317,14 +275,8 @@
             },
             "url": {
               "raw": "{{authServiceBaseUrl}}/v1/auth/login",
-              "host": [
-                "{{authServiceBaseUrl}}"
-              ],
-              "path": [
-                "v1",
-                "auth",
-                "login"
-              ]
+              "host": ["{{authServiceBaseUrl}}"],
+              "path": ["v1", "auth", "login"]
             }
           }
         },
@@ -344,19 +296,12 @@
             ],
             "body": {
               "mode": "raw",
-              "raw": "{\n  \"TxTp\": \"pacs.002.001.12\",\n  \"FIToFIPmtSts\": {\n    \"GrpHdr\": {\n      \"MsgId\": \"postman-sample\",\n      \"CreDtTm\": \"2026-09-14T13:09:29.125Z\"\n    },\n    \"TxInfAndSts\": {\n      \"OrgnlInstrId\": \"i\",\n      \"OrgnlEndToEndId\": \"e\",\n      \"TxSts\": \"ACSC\",\n      \"ChrgsInf\": [],\n      \"AccptncDtTm\": \"2026-09-14T13:09:29.142Z\",\n      \"InstgAgt\": {\n        \"FinInstnId\": {\n          \"ClrSysMmbId\": {\n            \"MmbId\": \"fsp\"\n          }\n        }\n      },\n      \"InstdAgt\": {\n        \"FinInstnId\": {\n          \"ClrSysMmbId\": {\n            \"MmbId\": \"fsp\"\n          }\n        }\n      }\n    }\n  }\n}"
+              "raw": "{\n  \"TxTp\": \"pacs.002.001.12\",\n  \"FIToFIPmtSts\": {\n    \"GrpHdr\": {\n      \"MsgId\": \"postman-sample\",\n      \"CreDtTm\": \"2026-09-28T08:41:57.177Z\"\n    },\n    \"TxInfAndSts\": {\n      \"OrgnlInstrId\": \"i\",\n      \"OrgnlEndToEndId\": \"e\",\n      \"TxSts\": \"ACSC\",\n      \"ChrgsInf\": [],\n      \"AccptncDtTm\": \"2026-09-28T08:41:57.185Z\",\n      \"InstgAgt\": {\n        \"FinInstnId\": {\n          \"ClrSysMmbId\": {\n            \"MmbId\": \"fsp\"\n          }\n        }\n      },\n      \"InstdAgt\": {\n        \"FinInstnId\": {\n          \"ClrSysMmbId\": {\n            \"MmbId\": \"fsp\"\n          }\n        }\n      }\n    }\n  }\n}"
             },
             "url": {
               "raw": "{{tmsBaseUrl}}/v1/evaluate/iso20022/pacs.002.001.12",
-              "host": [
-                "{{tmsBaseUrl}}"
-              ],
-              "path": [
-                "v1",
-                "evaluate",
-                "iso20022",
-                "pacs.002.001.12"
-              ]
+              "host": ["{{tmsBaseUrl}}"],
+              "path": ["v1", "evaluate", "iso20022", "pacs.002.001.12"]
             }
           }
         }
@@ -364,7 +309,7 @@
     },
     {
       "name": "PPA - Operator (US-PPA-15/17)",
-      "description": "mTLS-only listener (OPERATOR_PORT, default 3010) - a client certificate must be configured in Postman’s own Certificate manager (Settings → Certificates) for operatorBaseUrl, since client certs are not portable via a collection export. curl works without that setup: npm run curl:operator:replay (see package.json).",
+      "description": "Plain-HTTP listener (OPERATOR_PORT, default 3010) - restricted to trusted operator tooling at the network layer, not by a client certificate. curl: npm run curl:operator:replay (see package.json).",
       "item": [
         {
           "name": "Replay a DLQ entry",
@@ -378,15 +323,8 @@
             ],
             "url": {
               "raw": "{{operatorBaseUrl}}/dlq/{{dlqReplayId}}/{{dlqReplayMsgType}}/replay",
-              "host": [
-                "{{operatorBaseUrl}}"
-              ],
-              "path": [
-                "dlq",
-                "{{dlqReplayId}}",
-                "{{dlqReplayMsgType}}",
-                "replay"
-              ]
+              "host": ["{{operatorBaseUrl}}"],
+              "path": ["dlq", "{{dlqReplayId}}", "{{dlqReplayMsgType}}", "replay"]
             },
             "description": "id/msgType together identify the write_ahead row (keyed by both, not id alone - a request and its callback can share the same id). Outcome in the response body: resumed | failed (200), notFound (404), notFailed - not a DLQ entry (409), deferred - PPA→TMS circuit breaker open, retry shortly (503)."
           }

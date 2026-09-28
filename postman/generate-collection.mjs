@@ -129,9 +129,8 @@ const collection = {
     {
       name: 'PPA - Operator (US-PPA-15/17)',
       description:
-        'mTLS-only listener (OPERATOR_PORT, default 3010) - a client certificate must be configured in Postman’s own ' +
-        'Certificate manager (Settings → Certificates) for operatorBaseUrl, since client certs are not portable via a ' +
-        'collection export. curl works without that setup: npm run curl:operator:replay (see package.json).',
+        'Plain-HTTP listener (OPERATOR_PORT, default 3010) - restricted to trusted operator tooling at the network ' +
+        'layer, not by a client certificate. curl: npm run curl:operator:replay (see package.json).',
       item: [
         {
           name: 'Replay a DLQ entry',

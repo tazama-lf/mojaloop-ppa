@@ -1,4 +1,3 @@
-import { readFileSync } from 'node:fs';
 import fastifySwagger from '@fastify/swagger';
 import fastifySwaggerUi from '@fastify/swagger-ui';
 import { Ajv } from 'ajv';
@@ -6,19 +5,26 @@ import { Ajv } from 'ajv';
 import addFormatsPlugin from 'ajv-formats';
 const addFormats = addFormatsPlugin as unknown as (ajv: Ajv) => Ajv;
 import Fastify, { type FastifyError, type FastifyInstance } from 'fastify';
-import { configuration } from '../config.js';
-import { loggerService } from '../logger.js';
 import Routes from '../router.js';
 import envelopeSchema from '../schemas/event-envelope.json' with { type: 'json' };
 import { writeAheadValidationFailure } from '../services/write-ahead.service.js';
 
 /**
- * Fastify instance for the PPA's ingress, served over mutual TLS.
+ * Fastify instance for the PPA's ingress.
  *
- * `requestCert` + `rejectUnauthorized` reject any connection without a
- * recognised client certificate at the TLS layer - before Fastify routing or
- * application logic runs - per US-PPA-01. The allow-list (`ca`) is
- * configured to contain exactly the MLA's certificate (or its CA).
+ * Plain HTTP - mTLS is terminated at Nginx, not here. MLA reaches PPA only
+ * via Nginx, in the same environment, and PPA's own port is restricted to
+ * that path at the network layer (not something this code enforces).
+ * Originally the ingress ran its own mTLS handshake (US-PPA-01), which
+ * turned out to be an architectural oversight once Nginx sat in front of
+ * PPA on the same path MLA's health checks also use: Nginx can't easily
+ * present a client cert on their behalf, and duplicating the cert check
+ * behind Nginx added no real security, since anything that can't reach
+ * Nginx can't reach PPA either. Removed in favour of one place (Nginx) that
+ * enforces mTLS, one CA to rotate, and no more health-check-vs-mTLS
+ * conflict. PPA's *outbound* mTLS to TMS (`clients/tms.ts`) and the
+ * separate operator-replay listener (`clients/operator.ts`) are unrelated
+ * trust domains, not in scope for this change.
  *
  * ajv is configured with neither `removeAdditional` nor `useDefaults`:
  * silently stripping a field the MLA sent would hide contract drift this
@@ -41,13 +47,9 @@ ajv.addSchema(eventEnvelopeSchema);
 
 let fastify: FastifyInstance;
 
-/**
- * Builds and readies a Fastify instance with schemas, swagger and routes
- * registered - everything except the transport (`https` options), so tests
- * can `inject()` against a plain HTTP instance without real certs.
- */
-export async function buildApp(options: Record<string, unknown> = {}): Promise<FastifyInstance> {
-  const app = Fastify({ logger: false, ...options }) as FastifyInstance;
+/** Builds and readies a Fastify instance with schemas, swagger and routes registered. */
+export async function buildApp(): Promise<FastifyInstance> {
+  const app = Fastify({ logger: false }) as FastifyInstance;
 
   app.addSchema(eventEnvelopeSchema);
   app.setValidatorCompiler(({ schema }) => ajv.compile(schema));
@@ -86,27 +88,9 @@ export async function buildApp(options: Record<string, unknown> = {}): Promise<F
   return app;
 }
 
-// TODO(US-PPA-01 follow-up): cover with a real mTLS integration test (self-signed
-// certs, live HTTPS handshake) - `inject()` in router.test.ts can't exercise the
-// TLS layer these two functions set up. Excluded from coverage until then.
 /* istanbul ignore next */
 export default async function initializeFastifyClient(): Promise<FastifyInstance> {
-  if (configuration.docsInsecureHttp) {
-    loggerService.warn('DOCS_INSECURE_HTTP is set - serving plain HTTP with NO mTLS on any route. Dev only.', 'initializeFastifyClient');
-    fastify = await buildApp();
-    return fastify;
-  }
-
-  fastify = await buildApp({
-    https: {
-      cert: readFileSync(configuration.mtls.certPath),
-      key: readFileSync(configuration.mtls.keyPath),
-      ca: readFileSync(configuration.mtls.caPath),
-      requestCert: true,
-      rejectUnauthorized: true,
-      minVersion: 'TLSv1.2',
-    },
-  });
+  fastify = await buildApp();
   return fastify;
 }
 

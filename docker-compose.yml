@@ -10,16 +10,12 @@ services:
     environment:
       HOST: 0.0.0.0
       METRICS_HOST: 0.0.0.0
-      MTLS_CERT_PATH: /home/app/certs/server.crt
-      MTLS_KEY_PATH: /home/app/certs/server.key
-      MTLS_CA_PATH: /home/app/certs/ca.crt
-      # US-PPA-15: operator-replay listener - its own trust domain, own cert set (same bind-mounted
-      # ./certs dir as above). Was missing entirely before this pass - the container would have
-      # booted the listener fine internally but nothing outside the container could reach it.
+      # PPA's own ingress is plain HTTP - mTLS is terminated at Nginx, in front of it, not here
+      # (see clients/fastify.ts's doc comment). This container's port should only be reachable
+      # from Nginx, not published externally, in any real deployment.
+      # US-PPA-15: operator-replay listener - also plain HTTP now (see clients/operator.ts's doc
+      # comment); restrict its port to trusted operator tooling only, same network-layer posture.
       OPERATOR_HOST: 0.0.0.0
-      OPERATOR_MTLS_CERT_PATH: /home/app/certs/ppa-operator-server.crt
-      OPERATOR_MTLS_KEY_PATH: /home/app/certs/ppa-operator-server.key
-      OPERATOR_MTLS_CA_PATH: /home/app/certs/operator-client-ca.crt
       PG_HOST: postgres
       PG_PORT: 5432
       PG_USER: ppa

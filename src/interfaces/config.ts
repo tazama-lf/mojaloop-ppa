@@ -1,12 +1,3 @@
-export interface MtlsConfig {
-  /** PPA's own server certificate (PEM), presented to connecting clients. */
-  certPath: string;
-  /** PPA's server private key (PEM). */
-  keyPath: string;
-  /** CA (or single leaf cert) MLA's client certificate must chain to. Allow-list of exactly one entry, per US-PPA-01. */
-  caPath: string;
-}
-
 /**
  * PPA's own write-ahead/DLQ store (FSD §4.7) - one Postgres instance, two
  * write paths (write-ahead on receipt, DLQ on failure), kept entirely
@@ -56,14 +47,13 @@ export interface CacheConfig {
 
 /**
  * Prometheus scrape endpoint (CCH's confirmed monitoring stack - System
- * Deployment IDD §10: Prometheus/Grafana/Loki/Tempo/Mimir). Deliberately a
- * separate listener from the mTLS ingress Fastify instance, not a route on
- * it: Prometheus scrapes over the cluster-internal network, never through
- * the public load balancer MLA's traffic uses (IDD §11.1's subnet model),
- * and requiring a client cert here would mean either breaking US-PPA-01's
- * "exactly one allow-listed certificate" contract or mixing an external
- * caller's trust domain with an internal scraper's - so this listener is
- * plain HTTP, secured by network segmentation, not mTLS.
+ * Deployment IDD §10: Prometheus/Grafana/Loki/Tempo/Mimir). A separate
+ * listener from the ingress Fastify instance, not a route on it: Prometheus
+ * scrapes over the cluster-internal network, never through Nginx, so this
+ * listener is plain HTTP, secured by network segmentation rather than a
+ * cert check - the same reasoning the ingress and operator listeners now
+ * also follow (see `clients/fastify.ts`'s and `clients/operator.ts`'s doc
+ * comments).
  */
 export interface MetricsConfig {
   host: string;
@@ -72,11 +62,10 @@ export interface MetricsConfig {
 
 /**
  * PPA's *outbound* mTLS identity when calling TMS (US-PPA-13, FSD §6.6) -
- * same three-field shape as `MtlsConfig` above, but a separate type: that
- * one documents PPA's *server* identity presented to MLA; this one is the
- * *client* identity PPA presents to TMS. Different trust domain, different
- * cert files, kept as a distinct type so the doc comments stay accurate to
- * which direction each config describes.
+ * the *client* identity PPA presents to TMS. This is the only mTLS PPA
+ * itself still runs - both inbound listeners (ingress and operator-replay)
+ * are now plain HTTP, secured by network segmentation instead (see
+ * `clients/fastify.ts`'s and `clients/operator.ts`'s doc comments).
  */
 export interface TmsMtlsConfig {
   /** PPA's own client certificate (PEM), presented to TMS. */
@@ -129,19 +118,16 @@ export interface TmsConfig {
 }
 
 /**
- * The operator-replay listener (US-PPA-15) - a separate mTLS-gated Fastify
- * instance from the MLA-only ingress one (`clients/fastify.ts`), mirroring
- * the precedent already set for `metrics-server.ts` (a different caller
- * gets its own listener, not a route mixed onto an existing one). MLA's
- * ingress allow-list (`MtlsConfig` above) stays an allow-list of exactly
- * one certificate; operators get their own CA here rather than being added
- * to it or to TMS's own outbound identity (`TmsMtlsConfig`) - three
- * distinct trust domains, three distinct configs.
+ * The operator-replay listener (US-PPA-15) - a separate Fastify instance
+ * from the MLA-facing ingress one (`clients/fastify.ts`), mirroring the
+ * precedent already set for `metrics-server.ts` (a different caller gets
+ * its own listener, not a route mixed onto an existing one). Plain HTTP,
+ * same as both those listeners - see `clients/operator.ts`'s doc comment
+ * for why its own mTLS was removed.
  */
 export interface OperatorConfig {
   host: string;
   port: number;
-  mtls: MtlsConfig;
 }
 
 /** DLQ retention/purge (US-PPA-15 AC: "90-day retention... purged or archived"). No external job scheduler exists in this codebase - a simple in-process interval timer, not an assumed cron; flagged as an operational choice, not just a code one. */
@@ -157,18 +143,10 @@ export interface Configuration {
   port: number;
   logLevel: string;
   logPretty: boolean;
-  mtls: MtlsConfig;
   postgres: PostgresConfig;
   cache: CacheConfig;
   metrics: MetricsConfig;
   tms: TmsConfig;
   operator: OperatorConfig;
   dlq: DlqConfig;
-  /**
-   * Dev-only escape hatch: serves plain HTTP instead of mTLS, so tools like a
-   * browser (Swagger UI) that can't easily present a client cert can reach
-   * the server. This drops mTLS for every route, not just /documentation -
-   * there is no per-route TLS. Refused at boot outside `nodeEnv !== 'dev'`.
-   */
-  docsInsecureHttp: boolean;
 }

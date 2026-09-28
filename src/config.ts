@@ -72,11 +72,6 @@ export const configuration: Configuration = {
   port: readNumber('PORT', DEFAULT_PORT),
   logLevel: readString('LOG_LEVEL', 'info'),
   logPretty: readBoolean('LOG_PRETTY', false),
-  mtls: {
-    certPath: readString('MTLS_CERT_PATH', 'certs/ppa-server.crt'),
-    keyPath: readString('MTLS_KEY_PATH', 'certs/ppa-server.key'),
-    caPath: readString('MTLS_CA_PATH', 'certs/mla-client-ca.crt'),
-  },
   postgres: {
     host: readString('PG_HOST', 'localhost'),
     port: readNumber('PG_PORT', DEFAULT_PG_PORT),
@@ -126,19 +121,9 @@ export const configuration: Configuration = {
   operator: {
     host: readString('OPERATOR_HOST', '0.0.0.0'),
     port: readNumber('OPERATOR_PORT', DEFAULT_OPERATOR_PORT),
-    mtls: {
-      certPath: readString('OPERATOR_MTLS_CERT_PATH', 'certs/ppa-operator-server.crt'),
-      keyPath: readString('OPERATOR_MTLS_KEY_PATH', 'certs/ppa-operator-server.key'),
-      caPath: readString('OPERATOR_MTLS_CA_PATH', 'certs/operator-client-ca.crt'),
-    },
   },
   dlq: {
     retentionDays: readNumber('DLQ_RETENTION_DAYS', DEFAULT_DLQ_RETENTION_DAYS),
     purgeIntervalMs: readNumber('DLQ_PURGE_INTERVAL_MS', DEFAULT_DLQ_PURGE_INTERVAL_MS),
   },
-  docsInsecureHttp: readBoolean('DOCS_INSECURE_HTTP', false),
 };
-
-if (configuration.docsInsecureHttp && configuration.nodeEnv !== 'dev') {
-  throw new Error('DOCS_INSECURE_HTTP is only permitted when NODE_ENV=dev - it serves plain HTTP with no mTLS on every route');
-}

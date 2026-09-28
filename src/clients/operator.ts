@@ -1,4 +1,3 @@
-import { readFileSync } from 'node:fs';
 import Fastify, { type FastifyInstance, type FastifyReply, type FastifyRequest } from 'fastify';
 import { configuration } from '../config.js';
 import { loggerService } from '../logger.js';
@@ -8,12 +7,22 @@ import { processEnvelope } from '../services/pipeline.service.js';
 import { replayWriteAhead } from '../services/write-ahead.service.js';
 
 /**
- * Operator-replay listener (US-PPA-15) - a separate mTLS-gated Fastify
- * instance from the MLA-only ingress one (`clients/fastify.ts`), mirroring
- * the precedent already set for `metrics-server.ts` (a different caller
- * gets its own listener, not a route mixed onto an existing one). See
- * `interfaces/config.ts`'s `OperatorConfig` doc comment for why this can't
- * just reuse MLA's allow-list or TMS's outbound identity.
+ * Operator-replay listener (US-PPA-15) - a separate Fastify instance from
+ * the MLA-facing ingress one (`clients/fastify.ts`), mirroring the
+ * precedent already set for `metrics-server.ts` (a different caller gets
+ * its own listener, not a route mixed onto an existing one).
+ *
+ * Plain HTTP, same reasoning as the ingress listener's own mTLS removal
+ * (see `clients/fastify.ts`'s doc comment): this listener isn't reachable
+ * from MLA's traffic at all, only from operator tooling in the same
+ * environment, so a second cert check behind that network boundary adds no
+ * real security. Note the audit trail (`audit-log.service.ts`) never
+ * actually recorded the caller's cert subject - it logs the replay outcome
+ * against the DLQ entry, not who triggered it - so nothing there regresses.
+ * This listener does perform a privileged, state-changing action (replaying
+ * a DLQ entry), so restricting its port to trusted operator tooling only -
+ * enforced at the network layer, not in this code - still matters, same as
+ * it did before this change.
  */
 
 const HTTP_OK = 200;
@@ -47,8 +56,8 @@ const handleReplay = async (req: FastifyRequest<{ Params: ReplayParams }>, reply
 };
 
 /** Builds and readies the operator app without binding a port, so tests can `inject()` against it directly. */
-export async function buildOperatorApp(options: Record<string, unknown> = {}): Promise<FastifyInstance> {
-  const app = Fastify({ logger: false, ...options }) as FastifyInstance;
+export async function buildOperatorApp(): Promise<FastifyInstance> {
+  const app = Fastify({ logger: false }) as FastifyInstance;
   // Path includes msgType (not just id) - write_ahead is keyed by {id, msgType} (found and fixed
   // this session, schemas/write-ahead.ts), so id alone no longer identifies a unique row.
   app.post<{ Params: ReplayParams }>('/dlq/:id/:msgType/replay', { schema: replaySchema }, handleReplay);
@@ -62,16 +71,7 @@ let server: FastifyInstance;
 // unit tests, same as `clients/fastify.ts`'s equivalents.
 /* istanbul ignore next */
 export async function initializeOperatorServer(): Promise<FastifyInstance> {
-  server = await buildOperatorApp({
-    https: {
-      cert: readFileSync(configuration.operator.mtls.certPath),
-      key: readFileSync(configuration.operator.mtls.keyPath),
-      ca: readFileSync(configuration.operator.mtls.caPath),
-      requestCert: true,
-      rejectUnauthorized: true,
-      minVersion: 'TLSv1.2',
-    },
-  });
+  server = await buildOperatorApp();
   await server.listen({ port: configuration.operator.port, host: configuration.operator.host });
   loggerService.log(
     `Operator server listening on ${configuration.operator.host}:${configuration.operator.port}`,

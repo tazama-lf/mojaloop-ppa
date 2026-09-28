@@ -33,7 +33,7 @@ US-PPA-02 uses for ValKey/write-ahead-store outages), the pacs.008 post-send
 identifier write-back US-PPA-11 depends on, and the pacs.002-is-terminal
 ValKey state clear (FSD §6.4.4). US-PPA-15 (Epic 10) is also done: a generic
 DLQ-write alert, `isoMessageType` on every dead-lettered row, and a real
-operator-triggered replay path — its own mTLS listener (`clients/operator.ts`,
+operator-triggered replay path — its own listener (`clients/operator.ts`,
 `POST /dlq/:id/:msgType/replay`), its own `replay-of` audit trail, and a 90-day
 retention purge. Building it surfaced and fixed a real pre-existing bug in
 the startup sweep too (see that story's own addendum below for what it was).
@@ -118,12 +118,12 @@ src/
 ├── logger.ts                # pino-backed logging wrapper
 ├── router.ts                # Route registration + handlers
 ├── clients/
-│   ├── fastify.ts           # HTTPS/mTLS server, ajv validation, swagger
+│   ├── fastify.ts           # Plain-HTTP ingress server (mTLS terminated at Nginx, in front of it), ajv validation, swagger
 │   ├── postgres.ts          # Write-ahead/DLQ store connection (pg.Pool)
 │   ├── cache.ts             # ValKey: reachability probe, correlation merge, quote-id-map, state clear
 │   ├── tms.ts                # US-PPA-13: one PPA->TMS POST attempt (mTLS via undici Agent), real network - istanbul-ignored, injectable for tests
 │   ├── metrics-server.ts    # Prometheus scrape endpoint - separate listener, no mTLS
-│   └── operator.ts          # US-PPA-15: operator-replay listener - separate mTLS listener, own operator CA, POST /dlq/:id/:msgType/replay
+│   └── operator.ts          # US-PPA-15: operator-replay listener - separate plain-HTTP listener, POST /dlq/:id/:msgType/replay
 ├── services/
 │   ├── health.service.ts          # Liveness/readiness logic
 │   ├── write-ahead.service.ts     # Persist, resolve, dead-letter, startup sweep, US-PPA-15's replay + DLQ purge scheduler
@@ -155,13 +155,28 @@ src/
 postman/                       # Postman collection + its generator script (see "API Documentation & Testing Tools" below)
 ```
 
-**Ingress (US-PPA-01):** four per-action POST endpoints
+**Ingress (US-PPA-01, revised):** four per-action POST endpoints
 (`/QUOTES`, `/FXQUOTES`, `/TRANSFERS`, `/FXTRANSFERS`) plus `/health/live`
-and `/health/ready`, served exclusively over mutual TLS (`requestCert` +
-`rejectUnauthorized`, TLS 1.2 minimum). Each endpoint accepts both legs of
-its event type (request and callback), distinguished by the envelope's
-`msgType`, not by a separate endpoint per leg. Swagger UI is mounted at
-`/documentation`.
+and `/health/ready`. Originally this listener ran its own mutual TLS
+(`requestCert` + `rejectUnauthorized`), per US-PPA-01's own text — but that
+turned out to be an architectural oversight once Nginx sat in front of PPA
+on the same path both MLA's traffic and its health checks use: MLA reaches
+PPA only via Nginx, both in the same environment, so terminating mTLS a
+second time behind Nginx added no real boundary (anything that can't reach
+Nginx can't reach PPA either) while actively breaking health checks, since
+MLA's own probes generally can't present a client certificate through a
+proxy hop. **Fix:** mTLS now terminates at Nginx alone; PPA's ingress is
+plain HTTP, and PPA's own port must be reachable only from Nginx (network
+segmentation, not application code — same posture the metrics listener
+already used). Each endpoint accepts both legs of its event type (request
+and callback), distinguished by the envelope's `msgType`, not by a separate
+endpoint per leg. Swagger UI is mounted at `/documentation`, and the old
+`DOCS_INSECURE_HTTP` escape hatch (needed only because Swagger UI couldn't
+present a client cert) is gone along with the mTLS it existed to bypass.
+PPA's _outbound_ mTLS to TMS is an unrelated trust domain and is
+unaffected — see its own section below. The separate operator-replay
+listener followed the same reasoning shortly after and dropped its own
+inbound mTLS too — see its Todos addendum for why.
 
 **Write-ahead persist (US-PPA-02):** before acknowledging MLA, PPA checks
 that both its write-ahead store (PostgreSQL) and ValKey are reachable — a
@@ -197,14 +212,12 @@ ValKey, not just `ioredis-mock`).
 
 **Metrics (prep for US-PPA-07):** a separate Prometheus scrape endpoint
 (`GET /metrics` on its own listener, `METRICS_PORT`, default `9464`) —
-plain HTTP, no mTLS, deliberately not a route on the ingress Fastify
-instance. CCH's confirmed monitoring stack is Prometheus/Grafana/Loki/
-Tempo/Mimir (System Deployment IDD §10); Prometheus scrapes over the
-cluster-internal network, never through the public load balancer MLA's
-traffic uses, so this listener relies on network segmentation rather than
-TLS client certs — putting it behind the same mTLS as ingress would mean
-either breaking US-PPA-01's "exactly one allow-listed certificate" contract
-or mixing an external caller's trust domain with an internal scraper's.
+plain HTTP, deliberately not a route on the ingress Fastify instance.
+CCH's confirmed monitoring stack is Prometheus/Grafana/Loki/Tempo/Mimir
+(System Deployment IDD §10); Prometheus scrapes over the cluster-internal
+network, never through Nginx, so this listener relies on network
+segmentation rather than a cert check — the ingress listener itself now
+follows the same posture (see "Ingress (US-PPA-01, revised)" above).
 Verified against a real container: confirmed listening, confirmed serving
 real Prometheus exposition format, confirmed the main ingress port has no
 `/metrics` route (a genuinely separate instance, not just a separate path).
@@ -252,34 +265,30 @@ All configuration is environment-driven (`src/config.ts`), resolved once at
 boot; a missing _required_ variable fails startup rather than failing at
 first use. Copy `.env.template` to `.env` and adjust for local development.
 
-| Variable                                             | Default                                                              | Purpose                                                                                                                                  |
-| ---------------------------------------------------- | -------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------- |
-| `FUNCTION_NAME`                                      | `payment-platform-adaptor`                                           | Logger service name                                                                                                                      |
-| `NODE_ENV`                                           | `dev`                                                                | `dev`/`test`/`production` — gates `DOCS_INSECURE_HTTP`                                                                                   |
-| `HOST` / `PORT`                                      | `0.0.0.0` / `3002`                                                   | Bind address                                                                                                                             |
-| `LOG_LEVEL` / `LOG_PRETTY`                           | `info` / `false`                                                     | pino logging                                                                                                                             |
-| `MTLS_CERT_PATH`/`_KEY_PATH`                         | `certs/ppa-server.{crt,key}`                                         | PPA's own server certificate/key                                                                                                         |
-| `MTLS_CA_PATH`                                       | `certs/mla-client-ca.crt`                                            | CA (or single leaf) MLA's client cert must chain to                                                                                      |
-| `DOCS_INSECURE_HTTP`                                 | `false`                                                              | **Dev only.** Serves plain HTTP, no mTLS on any route — refused outside `NODE_ENV=dev`. See below.                                       |
-| `PG_HOST`/`PORT`/`USER`/`PASSWORD`/`DATABASE`        | `localhost`/`5432`/`ppa`/`ppa`/`ppa`                                 | Write-ahead/DLQ store (PostgreSQL)                                                                                                       |
-| `PG_SSL`                                             | `false`                                                              | Enable TLS to Postgres                                                                                                                   |
-| `PG_POOL_MAX`                                        | `10`                                                                 | Connection pool size                                                                                                                     |
-| `WRITE_AHEAD_MAX_ATTEMPTS`                           | `3`                                                                  | Startup sweep's auto-resume budget before dead-lettering                                                                                 |
-| `CACHE_HOST`/`PORT`/`PASSWORD`/`DB`                  | `localhost`/`6379`/-/`0`                                             | ValKey — correlation cache (US-PPA-05/06)                                                                                                |
-| `CACHE_CORRELATION_TTL_SECONDS`                      | `300`                                                                | Correlation-state TTL (static default, not the FSD's real formula — see below)                                                           |
-| `CACHE_PARK_THRESHOLD_SECONDS`                       | `30`                                                                 | US-PPA-16: park an in-progress leg when its ValKey TTL drops to/below this many seconds                                                  |
-| `CACHE_PARK_SCAN_INTERVAL_MS`                        | `10000`                                                              | US-PPA-16: how often the TTL-expiry monitor scans for at-risk legs                                                                       |
-| `METRICS_HOST`/`METRICS_PORT`                        | `0.0.0.0`/`9464`                                                     | Prometheus scrape endpoint — separate listener, no mTLS                                                                                  |
-| `TMS_BASE_URL`                                       | `https://localhost:9443`                                             | US-PPA-13: Tazama TMS base URL PPA dispatches assembled messages to                                                                      |
-| `TMS_MTLS_CERT_PATH`/`_KEY_PATH`/`_CA_PATH`          | `certs/ppa-client.{crt,key}`/`certs/tms-server-ca.crt`               | PPA's own _outbound_ mTLS identity when calling TMS — a distinct trust domain from `MTLS_*` above (that's PPA's inbound server identity) |
-| `TMS_TIMEOUT_MS`                                     | `5000`                                                               | Per-attempt request timeout                                                                                                              |
-| `TMS_RETRY_MAX_ATTEMPTS`/`_BASE_DELAY_MS`            | `3`/`1000`                                                           | PPA→TMS send retry/backoff — placeholder numbers pending FSD Open Item #1/R-31                                                           |
-| `TMS_BREAKER_FAILURE_THRESHOLD`/`_RESET_INTERVAL_MS` | `5`/`30000`                                                          | PPA→TMS circuit breaker trip threshold / half-open re-probe interval                                                                     |
-| `TMS_AUTH_LOGIN_URL`/`_USERNAME`/`_PASSWORD`         | -                                                                    | auth-service login (FSD §6.6) — PPA's real bearer-token chain, not talking to Keycloak directly                                          |
-| `TMS_AUTH_FALLBACK_TTL_MS`                           | `300000`                                                             | Defensive-only fallback if the issued token's own `exp` claim can't be decoded                                                           |
-| `OPERATOR_HOST`/`OPERATOR_PORT`                      | `0.0.0.0`/`3010`                                                     | US-PPA-15: operator-replay listener bind address — separate mTLS trust domain from both `MTLS_*` and `TMS_MTLS_*`                        |
-| `OPERATOR_MTLS_CERT_PATH`/`_KEY_PATH`/`_CA_PATH`     | `certs/ppa-operator-server.{crt,key}`/`certs/operator-client-ca.crt` | Operator listener's own server identity + client-cert allow-list CA                                                                      |
-| `DLQ_RETENTION_DAYS`/`DLQ_PURGE_INTERVAL_MS`         | `90`/`86400000`                                                      | US-PPA-15 AC's 90-day DLQ retention — also governs `parked_correlation`'s retention (US-PPA-16), one policy for both                     |
+| Variable                                             | Default                                                | Purpose                                                                                                              |
+| ---------------------------------------------------- | ------------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------- |
+| `FUNCTION_NAME`                                      | `payment-platform-adaptor`                             | Logger service name                                                                                                  |
+| `NODE_ENV`                                           | `dev`                                                  | `dev`/`test`/`production`                                                                                            |
+| `HOST` / `PORT`                                      | `0.0.0.0` / `3002`                                     | Bind address — plain HTTP; restrict externally to Nginx only (see Ingress above)                                     |
+| `LOG_LEVEL` / `LOG_PRETTY`                           | `info` / `false`                                       | pino logging                                                                                                         |
+| `PG_HOST`/`PORT`/`USER`/`PASSWORD`/`DATABASE`        | `localhost`/`5432`/`ppa`/`ppa`/`ppa`                   | Write-ahead/DLQ store (PostgreSQL)                                                                                   |
+| `PG_SSL`                                             | `false`                                                | Enable TLS to Postgres                                                                                               |
+| `PG_POOL_MAX`                                        | `10`                                                   | Connection pool size                                                                                                 |
+| `WRITE_AHEAD_MAX_ATTEMPTS`                           | `3`                                                    | Startup sweep's auto-resume budget before dead-lettering                                                             |
+| `CACHE_HOST`/`PORT`/`PASSWORD`/`DB`                  | `localhost`/`6379`/-/`0`                               | ValKey — correlation cache (US-PPA-05/06)                                                                            |
+| `CACHE_CORRELATION_TTL_SECONDS`                      | `300`                                                  | Correlation-state TTL (static default, not the FSD's real formula — see below)                                       |
+| `CACHE_PARK_THRESHOLD_SECONDS`                       | `30`                                                   | US-PPA-16: park an in-progress leg when its ValKey TTL drops to/below this many seconds                              |
+| `CACHE_PARK_SCAN_INTERVAL_MS`                        | `10000`                                                | US-PPA-16: how often the TTL-expiry monitor scans for at-risk legs                                                   |
+| `METRICS_HOST`/`METRICS_PORT`                        | `0.0.0.0`/`9464`                                       | Prometheus scrape endpoint — separate listener, no mTLS                                                              |
+| `TMS_BASE_URL`                                       | `https://localhost:9443`                               | US-PPA-13: Tazama TMS base URL PPA dispatches assembled messages to                                                  |
+| `TMS_MTLS_CERT_PATH`/`_KEY_PATH`/`_CA_PATH`          | `certs/ppa-client.{crt,key}`/`certs/tms-server-ca.crt` | PPA's own _outbound_ mTLS identity when calling TMS — the only mTLS PPA itself still runs                            |
+| `TMS_TIMEOUT_MS`                                     | `5000`                                                 | Per-attempt request timeout                                                                                          |
+| `TMS_RETRY_MAX_ATTEMPTS`/`_BASE_DELAY_MS`            | `3`/`1000`                                             | PPA→TMS send retry/backoff — placeholder numbers pending FSD Open Item #1/R-31                                       |
+| `TMS_BREAKER_FAILURE_THRESHOLD`/`_RESET_INTERVAL_MS` | `5`/`30000`                                            | PPA→TMS circuit breaker trip threshold / half-open re-probe interval                                                 |
+| `TMS_AUTH_LOGIN_URL`/`_USERNAME`/`_PASSWORD`         | -                                                      | auth-service login (FSD §6.6) — PPA's real bearer-token chain, not talking to Keycloak directly                      |
+| `TMS_AUTH_FALLBACK_TTL_MS`                           | `300000`                                               | Defensive-only fallback if the issued token's own `exp` claim can't be decoded                                       |
+| `OPERATOR_HOST`/`OPERATOR_PORT`                      | `0.0.0.0`/`3010`                                       | US-PPA-15: operator-replay listener bind address — plain HTTP; restrict externally to trusted operator tooling only  |
+| `DLQ_RETENTION_DAYS`/`DLQ_PURGE_INTERVAL_MS`         | `90`/`86400000`                                        | US-PPA-15 AC's 90-day DLQ retention — also governs `parked_correlation`'s retention (US-PPA-16), one policy for both |
 
 ## Local Development
 
@@ -293,18 +302,15 @@ npm start
 There is no `npm run dev` (no live-reload script yet) — `build` then `start`
 is the only supported local run path today.
 
-**Browsing `/documentation` without a client cert:** set
-`DOCS_INSECURE_HTTP=true` in `.env` (dev only; refused to boot outside
-`NODE_ENV=dev`) and hit `http://localhost:3000/documentation`. This disables
-mTLS on _every_ route, not just the docs — there's no per-route TLS in
-Fastify.
+**Browsing `/documentation`:** the ingress is plain HTTP (mTLS terminates
+at Nginx, in front of PPA — see "Ingress (US-PPA-01, revised)" above), so
+just hit `http://localhost:3000/documentation` directly. No client cert, no
+escape-hatch env var needed.
 
-**Testing the real mTLS path** (with `DOCS_INSECURE_HTTP` unset), using the
-dev cert set in `certs/`:
+**Smoke-testing the ingress:**
 
 ```bash
-npm run curl:mtls          # presents the client cert - expect 200
-npm run curl:mtls:reject   # no client cert - expect a TLS handshake failure, not a 401
+npm run curl:health   # GET /health/live - expect 200
 ```
 
 ## API Documentation & Testing Tools
@@ -320,10 +326,12 @@ FSD §7 corridor capture (DRPP-GP-01) verbatim, the same fixtures
 (`clients/operator.ts`) carries a full Fastify route schema
 (`src/schemas/operator-routes.ts`) — real `params` validation, plus every
 response shape (`200`/`404`/`409`/`503`) documented in code. This listener
-is _not_ on Swagger UI: it's mTLS-only with no `DOCS_INSECURE_HTTP` escape
-hatch (operators, not external integrators, are the audience), so a
-browsable page isn't the right fit the way it is for the MLA-facing ingress
-API — the schema file itself is the reference.
+is _not_ on Swagger UI: operators, not external integrators, are the
+audience, and it isn't reachable from outside trusted operator tooling in
+the first place (network segmentation, not mTLS — neither inbound listener
+runs its own any more, see "Ingress (US-PPA-01, revised)" above and its
+own Todos addendum), so a browsable page isn't the right fit here — the
+schema file itself is the reference.
 
 **Postman collection:** `postman/cch-ppa.postman_collection.json` — import
 directly into Postman. Three groups: PPA's own health/ingress endpoints;
@@ -331,11 +339,9 @@ the local Tazama test stack (`../deploy`, US-PPA-13) — a login request that
 auto-captures the returned token into a collection variable
 (`{{tazamaToken}}`), and a sample `POST /v1/evaluate/iso20022/pacs.002.001.12`
 that reuses it; and the operator-replay endpoint (`{{operatorBaseUrl}}`,
-`{{dlqReplayId}}`/`{{dlqReplayMsgType}}` collection variables) — note its
-own item description: mTLS means Postman needs a client certificate
-configured in **Settings → Certificates** for that host, since certs aren't
-portable via a collection export (`npm run curl:operator:replay` works
-without that setup). Set `tazamaUsername`/`tazamaPassword` (collection
+`{{dlqReplayId}}`/`{{dlqReplayMsgType}}` collection variables) — plain HTTP
+now, no client certificate needed (see its Todos addendum above for why).
+Set `tazamaUsername`/`tazamaPassword` (collection
 variables) to a real local-stack user before running Login. Regenerate
 after changing `ingress-examples.ts` or the operator route:
 
@@ -354,11 +360,12 @@ read-only, never baked into the image — `Dockerfile`'s final stage only
 copies `build/` and `node_modules`, and `.dockerignore` excludes `certs/`.
 Three ports are published: `PORT` (ingress, default 3000), `METRICS_PORT`
 (Prometheus, default 9464), and `OPERATOR_PORT` (US-PPA-15 operator-replay,
-default 3010) — found missing entirely during this pass (the container
+default 3010) — found missing entirely during that pass (the container
 booted the operator listener fine internally, but nothing outside the
-container could reach it) and fixed alongside its `OPERATOR_MTLS_*` env
-vars, same bind-mounted `./certs` directory the ingress listener already
-uses.
+container could reach it) and fixed alongside its env vars. The `./certs`
+mount is now only for PPA's outbound mTLS to TMS — neither inbound
+listener uses it any more (see "Ingress (US-PPA-01, revised)" above and
+the operator listener's own Todos addendum).
 
 ```bash
 docker compose up --build -d
@@ -414,7 +421,22 @@ push.
 - [x] Wire `/health/live` and `/health/ready` to their respective, instance-local-only scopes
 - [x] Write tests (Jest) covering the four POST endpoints (valid/invalid envelope) and each health endpoint's behaviour
 - [x] Added real Swagger request-body examples (two per endpoint: request leg + callback leg) — the FSD §7 corridor capture verbatim, not invented, selectable from Swagger UI's example dropdown; source of truth `src/schemas/ingress-examples.ts`. Started a Postman collection alongside it (`postman/`), generated from the same fixtures so it can't drift — see the "API Documentation & Testing Tools" section above
-- [ ] 🚩 DEFERRED: mTLS handshake test — valid certificate accepted, missing/unrecognised certificate rejected at the TLS layer. Needs real self-signed certs (CA, valid client leaf, untrusted leaf) and a live HTTPS handshake; not coverable via Fastify's `inject()`. See `TODO(US-PPA-01 follow-up)` in `src/clients/fastify.ts`.
+- [x] ~~DEFERRED: mTLS handshake test~~ — moot, see the addendum below: the ingress no longer runs its own mTLS handshake at all.
+
+#### Addendum — Ingress mTLS Moved to Nginx (Architectural Revision)
+
+Real deployment shape turned out to be MLA → Nginx → PPA, both PPA and Nginx in the same environment — not MLA reaching PPA's own TLS listener directly, which is what US-PPA-01's "exactly one allow-listed certificate" design assumed. Running PPA's own mTLS handshake behind Nginx added no real boundary (anything that can't reach Nginx can't reach PPA either) while actively breaking `/health/live`/`/health/ready`: MLA's own health probes generally can't present a client certificate through a proxy hop, so the two designs were in direct conflict on the same path.
+
+**Fix:** mTLS now terminates at Nginx alone. PPA's own ingress (`clients/fastify.ts`) is plain HTTP; PPA's port must be reachable only from Nginx, enforced by network segmentation, not application code — the same posture the metrics listener already used, for the same underlying reason (an internal-only caller behind the real trust boundary). PPA's _outbound_ mTLS to TMS (US-PPA-13) is an unrelated trust domain and is unaffected. The operator-replay listener (US-PPA-15) followed the same reasoning shortly after and also dropped its own inbound mTLS — see its own Todos addendum below for why that one applied too, despite not sitting on MLA's path.
+
+- [x] Removed the ingress `https`/mTLS options from `initializeFastifyClient` (`clients/fastify.ts`) — now builds and serves a plain-HTTP app, same as every test already exercised via `inject()`
+- [x] Removed the now-dead `DOCS_INSECURE_HTTP` escape hatch entirely (`config.ts`, `interfaces/config.ts`) — it existed only to let Swagger UI bypass the ingress's own mTLS, which no longer exists to bypass
+- [x] Removed the ingress's inbound `MtlsConfig` type and its `MTLS_CERT_PATH`/`_KEY_PATH`/`_CA_PATH` env vars entirely (`config.ts`, `interfaces/config.ts`) — no other listener needed that shape by the time the operator-replay listener's own mTLS was removed too (see its Todos addendum)
+- [x] Updated `docker-compose.yml`, `.env`/`.env.template`, and `npm run curl:mtls`/`curl:mtls:reject` (now `npm run curl:health`, a plain-HTTP smoke check) accordingly
+- [x] Updated every doc comment that justified the old design (`clients/fastify.ts`, `interfaces/config.ts`'s `MtlsConfig`/`MetricsConfig`/`OperatorConfig`, `schemas/operator-routes.ts`) to describe the current one, rather than leaving them to describe a boundary that no longer exists
+- [x] Removed the now-untestable `DOCS_INSECURE_HTTP` boot-guard tests from `config.test.ts`; full verification loop (`tsc`, `eslint`, `prettier`, Jest) re-run clean
+- [ ] 🚩 Operational, not code: PPA's container/service must actually be firewalled to Nginx-only in every real environment (dev, staging, prod) — this revision removes the application-layer check that used to (partially) stand in for that; the network-layer restriction is the only thing left enforcing it. Confirm with whoever owns the Nginx/ingress deployment config.
+- [ ] 🚩 Not verified in this pass: whether Nginx's own mTLS config (cert/CA files, `ssl_verify_client`) already exists — this revision only removes PPA's now-conflicting duplicate, it doesn't add or confirm the Nginx side.
 
 ### US-PPA-02 — Write-Ahead Persist Before Acknowledging MLA
 
@@ -680,6 +702,16 @@ Caught it building this story: replaying a genuinely unresolvable entry came bac
 - [x] Added tests for the two new distinctions this fix makes possible: a clean-return-but-already-self-dead-lettered outcome (trusted as-is, doesn't touch attempts) and a clean-return-but-still-pending outcome (counts toward the retry budget, same as a thrown exception)
 - [x] VERIFIED LIVE, at the code level (not just curl): ran PPA's actual built `getBearerToken()`/`postToTms()` - zero injected fakes - against the live local stack. Got a real token, sent a real pacs.002, got back the exact same classified `server-error` (500, `relation "pacs008" does not exist`) as the curl tests - confirms the production code path behaves identically to what curl already proved, not just the wire protocol in isolation
 
+#### Addendum — Operator-Replay mTLS Removed (Follow-on to the Ingress Revision Above)
+
+Same reasoning as the ingress listener's own mTLS removal (see US-PPA-01's addendum above), applied here too, confirmed with you: this listener was never on MLA's path at all, only reachable by operator tooling in the same environment, so its own cert check added no real boundary beyond what network segmentation already had to provide anyway. One difference worth being explicit about - unlike the ingress case, this listener performs a privileged, state-changing action (replaying a DLQ entry), so restricting its port to trusted operator tooling only matters at least as much as it did before, it's just enforced at the network layer now instead of doubled up at the application layer too. Checked the `replay-of` audit trail (`audit-log.service.ts`) before assuming this was safe: it never actually recorded the caller's cert subject in the first place (`target_id`/`outcome`/`detail` only), so nothing regresses there.
+
+- [x] Removed the operator listener's `https`/mTLS options from `initializeOperatorServer` (`clients/operator.ts`) - now builds and serves a plain-HTTP app, same as `operator.test.ts` already exercised via `inject()`
+- [x] Removed `OperatorConfig.mtls` and the now-fully-unused `MtlsConfig` type entirely (`interfaces/config.ts`), and the `OPERATOR_MTLS_CERT_PATH`/`_KEY_PATH`/`_CA_PATH` env vars (`config.ts`, `.env`, `.env.template`, `docker-compose.yml`)
+- [x] `npm run curl:operator:replay` no longer presents a client cert
+- [x] Full verification loop (`tsc`, `eslint`, `prettier`, Jest) re-run clean after both this and the ingress mTLS removal
+- [ ] 🚩 Same operational caveat as the ingress addendum: this listener's port must actually be firewalled to trusted operator tooling only in every real environment - confirm with whoever owns that deployment config
+
 ### US-PPA-16 — Park Correlation State Before ValKey TTL Expiry
 
 A real gap confirmed before starting: today, a pacs.002 trigger with no cached `pacs008SentIds` (either the pacs.008 leg never sent, or its ValKey entry simply expired) still gets built and sent to TMS with blank `OrgnlInstrId`/`OrgnlEndToEndId` (`resolveOriginalIds` logs a warning and returns `''`/`''` rather than refusing) - directly against this story's own AC ("not forwarded to TMS without identity resolution") and R-04's "never synthesize a pacs.002" prohibition. Confirmed with you before touching it: `handlePacs002` now refuses to send when no identity is resolvable anywhere (live cache or parked store), dead-lettering instead - tightening already-shipped US-PPA-11/13 behaviour, not just adding new code. This also dead-letters the genuine early-race case (fulfil arrives before the prepare's pacs.008 has even been sent yet) the same way, since nothing in this story alone can tell that apart from "never coming" - that distinction is exactly what US-PPA-17's bounded hold-and-retry is for.
@@ -737,12 +769,13 @@ Before this pass, real QUOTE traffic dead-lettered at local validation for both 
 
 ## Scripts
 
-| Command                                          | Purpose                                                                                                       |
-| ------------------------------------------------ | ------------------------------------------------------------------------------------------------------------- |
-| `npm run build`                                  | Compile TypeScript → `build/`                                                                                 |
-| `npm start`                                      | Run the compiled build (`node -r dotenv/config build/index.js`)                                               |
-| `npm test` / `npm run test:watch`                | Run the Jest suite (coverage enforced) / watch mode                                                           |
-| `npm run lint` / `npm run fix`                   | Check / auto-fix lint & format issues                                                                         |
-| `npm run curl:mtls` / `npm run curl:mtls:reject` | Manually verify the real mTLS handshake (needs a running server, see [Local Development](#local-development)) |
-| `npm run clean`                                  | Remove `build/`, `node_modules/`, `coverage/`, lockfile                                                       |
-| `npm run postman:generate`                       | Rebuild, then regenerate `postman/cch-ppa.postman_collection.json` from `src/schemas/ingress-examples.ts`     |
+| Command                           | Purpose                                                                                                       |
+| --------------------------------- | ------------------------------------------------------------------------------------------------------------- |
+| `npm run build`                   | Compile TypeScript → `build/`                                                                                 |
+| `npm start`                       | Run the compiled build (`node -r dotenv/config build/index.js`)                                               |
+| `npm test` / `npm run test:watch` | Run the Jest suite (coverage enforced) / watch mode                                                           |
+| `npm run lint` / `npm run fix`    | Check / auto-fix lint & format issues                                                                         |
+| `npm run curl:health`             | Smoke-test the ingress's `/health/live` (needs a running server, see [Local Development](#local-development)) |
+| `npm run curl:operator:replay`    | Manually smoke-test the operator-replay endpoint                                                              |
+| `npm run clean`                   | Remove `build/`, `node_modules/`, `coverage/`, lockfile                                                       |
+| `npm run postman:generate`        | Rebuild, then regenerate `postman/cch-ppa.postman_collection.json` from `src/schemas/ingress-examples.ts`     |

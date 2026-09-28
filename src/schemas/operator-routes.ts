@@ -1,12 +1,14 @@
 /**
  * Route schema for the operator-replay listener (US-PPA-15/17,
- * `clients/operator.ts`). Not exposed through a Swagger UI - this listener
- * is mTLS-only with no `docsInsecureHttp` escape hatch (operators, not
- * external integrators, are the audience), so a browsable `/documentation`
- * page isn't the right fit here the way it is for the MLA-facing ingress
- * API. This schema still buys real Fastify request validation on `params`,
- * and is the in-code reference for what the route actually accepts -
- * mirrors `schemas/routes.ts`'s `ingressSchema` shape.
+ * `clients/operator.ts`). Not exposed through a Swagger UI - operators, not
+ * external integrators, are the audience, and this listener isn't reachable
+ * from outside trusted operator tooling in the first place (network
+ * segmentation, not mTLS - see `clients/operator.ts`'s doc comment), so a
+ * browsable `/documentation` page isn't the right fit here the way it is
+ * for the MLA-facing ingress API. This schema still buys real Fastify
+ * request validation on `params`, and is the in-code reference for what
+ * the route actually accepts - mirrors `schemas/routes.ts`'s
+ * `ingressSchema` shape.
  */
 
 const HTTP_OK = 200;
