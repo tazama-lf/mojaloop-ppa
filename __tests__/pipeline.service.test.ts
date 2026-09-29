@@ -269,9 +269,13 @@ describe('pipeline.service', () => {
     const anchor = transferPrepareExample.id; // real FSD §7 corridor-capture fixtures - prepare and fulfil share this id
 
     // Cache the real quote/quoteCallback/fxQuoteCallback data the pacs.008 mapping/completeness check
-    // needs, exactly as the live pipeline would (quote/quoteCallback dead-letter at pain.001/pain.013 -
-    // expected, unrelated to this test). The fxQuoteCallback also establishes cross-border classification
-    // (US-PPA-07) for free, same as a real cross-border corridor leg would.
+    // needs, exactly as the live pipeline would. Processed here in id order, not real corridor order
+    // (fxQuoteCallback normally precedes the quote request) - so both quote legs get discriminateQuote-
+    // discarded as domestic (no FX-quote state cached yet at that point), not dead-lettered; either way
+    // correlateEvent's own cache merge (which runs regardless of the discrimination outcome) still leaves
+    // the payer/payee identity this test's pacs.008 assertions depend on. Unrelated to this test either
+    // way. The fxQuoteCallback also establishes cross-border classification (US-PPA-07) for free, same
+    // as a real cross-border corridor leg would.
     await writeAhead(quoteRequestExample);
     await processEnvelope(quoteRequestExample).catch(() => {});
     await writeAhead(quoteCallbackExample);

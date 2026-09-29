@@ -214,6 +214,39 @@ describe('translation.service', () => {
 
       expect(message.CstmrCdtTrfInitn.PmtInf.CdtTrfTxInf.SplmtryData.Envlp.Doc.Cdtr.MrchntClssfctnCd).toBe('123');
     });
+
+    // Regression coverage for a real gap found via samples/mla-to-ppa-event-envelopes.md's real DRPP
+    // captures: complexName arrives as one opaque PII-tokenized string there, not the
+    // {firstName,middleName,lastName} object the golden-path fixture uses - D10
+    // (markdowns/03_pacs008_mapping.md) says Dbtr.Nm must fall back to payer.name in that case.
+    it("falls back to payer.name for Dbtr.Nm/InitgPty when personalInfo.complexName can't be decomposed into name parts (D10, extended by analogy from pacs.008)", () => {
+      const body = { ...quoteRequestBody, payer: { ...quoteRequestBody.payer, personalInfo: { complexName: 'tkn_opaque_payer_name' } } };
+      const message = buildPain001({ id: 'q-1', body }, baseState({}), pin);
+
+      expect(message.CstmrCdtTrfInitn.PmtInf.Dbtr.Nm).toBe('Display-Test');
+      expect(message.CstmrCdtTrfInitn.GrpHdr.InitgPty.Nm).toBe('Display-Test');
+    });
+
+    // Regression coverage for a real gap found via samples/mla-to-ppa-event-envelopes.md's
+    // Transaction 5, documented there as "a real, naturally-occurring variant, not an injected
+    // fault": the payer carries only partyIdInfo, no personalInfo and no name at all - both D10
+    // sources genuinely absent, not just undecomposable, mirroring the payee's own already-
+    // confirmed MSISDN degrade (FSD Open Item #4, resolveCreditorName) but on the payer side.
+    it('degrades Dbtr.Nm/InitgPty to the payer MSISDN when the quote has neither personalInfo.complexName nor payer.name', () => {
+      const { name: _name, ...payerWithoutName } = quoteRequestBody.payer;
+      const body = { ...quoteRequestBody, payer: { ...payerWithoutName, personalInfo: undefined } };
+      const message = buildPain001({ id: 'q-1', body }, baseState({}), pin);
+
+      expect(message.CstmrCdtTrfInitn.PmtInf.Dbtr.Nm).toBe('16665551002');
+      expect(message.CstmrCdtTrfInitn.GrpHdr.InitgPty.Nm).toBe('16665551002');
+    });
+
+    it('defaults RmtInf.Ustrd to "" when the quote carries no note (extended by analogy from pacs.008\'s documented fallback for the identical source field)', () => {
+      const { note: _note, ...bodyWithoutNote } = quoteRequestBody;
+      const message = buildPain001({ id: 'q-1', body: bodyWithoutNote }, baseState({}), pin);
+
+      expect(message.CstmrCdtTrfInitn.PmtInf.CdtTrfTxInf.RmtInf).toEqual({ Ustrd: '' });
+    });
   });
 
   describe('resolvePain001Pin', () => {
@@ -429,6 +462,71 @@ describe('translation.service', () => {
       expect(message.FIToFICstmrCdtTrf.CdtTrfTxInf.InstdAmt).toBeUndefined();
       expect(message.FIToFICstmrCdtTrf.CdtTrfTxInf.XchgRate).toBeUndefined();
     });
+
+    // Regression coverage for a real gap found via samples/mla-to-ppa-event-envelopes.md's five
+    // real DRPP captures: none carries an extensionList or a `note`, and all five have
+    // initiatorType BUSINESS - every one dead-lettered on SttlmInf/ChrgBr/RmtInf/Purp before the
+    // fixes below (markdowns/03_pacs008_mapping.md's already-documented fallbacks/mapping).
+    it('falls back to CLRG/SLEV/"" (markdowns/03_pacs008_mapping.md) rather than omitting SttlmInf/ChrgBr/RmtInf when the quote callback carries no extensionList and the quote request carries no note', () => {
+      const envelope = { id: '01K7EV9TNQ1VKX84N0GSQH6MDD', body: transferPrepareBody };
+      const { extensionList: _extensionList, ...calloutWithoutExtensions } = quoteCallbackBody;
+      const { note: _note, ...requestWithoutNote } = quoteRequestBody;
+      const state = baseState({
+        quote: requestWithoutNote,
+        quoteCallback: calloutWithoutExtensions,
+        fxQuoteCallback: fxQuoteCallbackBody,
+      });
+      const message = buildPacs008(envelope, state, { msgId: 'msg-3', creDtTm: 'ts' });
+
+      const tx = message.FIToFICstmrCdtTrf;
+      expect(tx.GrpHdr.SttlmInf).toEqual({ SttlmMtd: 'CLRG' });
+      expect(tx.CdtTrfTxInf.ChrgBr).toBe('SLEV');
+      expect(tx.RmtInf).toEqual({ Ustrd: '' });
+    });
+
+    it('resolves Purp.Cd to MP2B for a real-world TRANSFER/BUSINESS quote (markdowns/03_pacs008_mapping.md), not just the golden-path TRANSFER/CONSUMER case', () => {
+      const envelope = { id: '01K7EV9TNQ1VKX84N0GSQH6MDD', body: transferPrepareBody };
+      const state = baseState({
+        quote: { ...quoteRequestBody, transactionType: { scenario: 'TRANSFER', initiator: 'PAYER', initiatorType: 'BUSINESS' } },
+        quoteCallback: quoteCallbackBody,
+        fxQuoteCallback: fxQuoteCallbackBody,
+      });
+      const message = buildPacs008(envelope, state, { msgId: 'msg-3', creDtTm: 'ts' });
+
+      expect(message.FIToFICstmrCdtTrf.CdtTrfTxInf.Purp).toEqual({ Cd: 'MP2B' });
+    });
+
+    it("falls back to payer.name for Dbtr.Nm/InitgPty when personalInfo.complexName can't be decomposed into name parts (D10, markdowns/03_pacs008_mapping.md) - real DRPP captures send it as one opaque PII-tokenized string", () => {
+      const envelope = { id: '01K7EV9TNQ1VKX84N0GSQH6MDD', body: transferPrepareBody };
+      const state = baseState({
+        quote: { ...quoteRequestBody, payer: { ...quoteRequestBody.payer, personalInfo: { complexName: 'tkn_opaque_payer_name' } } },
+        quoteCallback: quoteCallbackBody,
+        fxQuoteCallback: fxQuoteCallbackBody,
+      });
+      const message = buildPacs008(envelope, state, { msgId: 'msg-3', creDtTm: 'ts' });
+
+      expect(message.FIToFICstmrCdtTrf.CdtTrfTxInf.Dbtr.Nm).toBe('Display-Test');
+      expect(message.FIToFICstmrCdtTrf.CdtTrfTxInf.InitgPty.Nm).toBe('Display-Test');
+    });
+
+    // Regression coverage for a real gap found via samples/mla-to-ppa-event-envelopes.md's
+    // Transaction 5, documented there as "a real, naturally-occurring variant, not an injected
+    // fault": the payer carries only partyIdInfo, no personalInfo and no name at all - both D10
+    // sources genuinely absent, not just undecomposable, mirroring the payee's own already-
+    // confirmed MSISDN degrade (FSD Open Item #4, resolveCreditorName) but on the payer side.
+    it('degrades Dbtr.Nm/InitgPty to the payer MSISDN when the quote has neither personalInfo.complexName nor payer.name', () => {
+      const envelope = { id: '01K7EV9TNQ1VKX84N0GSQH6MDD', body: transferPrepareBody };
+      const { name: _name, ...payerWithoutName } = quoteRequestBody.payer;
+      const state = baseState({
+        quote: { ...quoteRequestBody, payer: { ...payerWithoutName, personalInfo: undefined } },
+        quoteCallback: quoteCallbackBody,
+        fxQuoteCallback: fxQuoteCallbackBody,
+      });
+      const message = buildPacs008(envelope, state, { msgId: 'msg-3', creDtTm: 'ts' });
+
+      expect(message.FIToFICstmrCdtTrf.CdtTrfTxInf.Dbtr.Nm).toBe('16665551002');
+      expect(message.FIToFICstmrCdtTrf.CdtTrfTxInf.InitgPty.Nm).toBe('16665551002');
+    });
   });
 
   describe('resolvePacs008Pin', () => {
@@ -482,6 +580,24 @@ describe('translation.service', () => {
       const message = buildPacs002(envelope, baseState({}), { msgId: 'msg-4', creDtTm: 'ts' });
 
       expect(message.FIToFIPmtSts.TxInfAndSts.TxSts).toBe(expected);
+    });
+
+    // Regression coverage for a real gap found via samples/mla-to-ppa-event-envelopes.md's real DRPP
+    // captures: the TRANSFER callback body there is the ISO-egress shape ({GrpHdr, TxInfAndSts}) -
+    // the same wire duality classification.service.ts's extractDirectAnchor already documented for
+    // FXTRANSFER's callback, turns out TRANSFER carries it too - not the FSPIOP-native
+    // transferState/completedTimestamp shape the golden-path fixture uses.
+    it('reads TxSts/AccptncDtTm from the ISO-egress shape (TxInfAndSts.TxSts/PrcgDt.DtTm) when the body carries no FSPIOP-native transferState/completedTimestamp', () => {
+      const envelope = {
+        id: 'transfer-1',
+        body: { GrpHdr: { MsgId: 'x', CreDtTm: 'y' }, TxInfAndSts: { TxSts: 'COMM', PrcgDt: { DtTm: '2026-08-11T15:11:09.654Z' } } },
+        'fspiop-source': 'fsp-a',
+        'fspiop-destination': 'fsp-b',
+      };
+      const message = buildPacs002(envelope, baseState({}), { msgId: 'msg-4', creDtTm: 'ts' });
+
+      expect(message.FIToFIPmtSts.TxInfAndSts.TxSts).toBe('ACSC');
+      expect(message.FIToFIPmtSts.TxInfAndSts.AccptncDtTm).toBe('2026-08-11T15:11:09.654Z');
     });
 
     it('omits TxSts (does not guess) for an unrecognised transferState', () => {

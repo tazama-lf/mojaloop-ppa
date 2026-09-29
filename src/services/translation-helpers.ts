@@ -65,6 +65,21 @@ export function resolveCreditorName(body: unknown): string | undefined {
   return readString(body, ['payee', 'partyIdInfo', 'partyIdentifier']);
 }
 
+/**
+ * `Dbtr.Nm`/`DbtrAcct.Nm`'s final fallback - the payer's own MSISDN, once
+ * both `personalInfo.complexName` (D10, `03_pacs008_mapping.md`) and
+ * `payer.name` are exhausted. Mirrors `resolveCreditorName`'s already-
+ * confirmed payee-side degrade (FSD Open Item #4), extended to the payer:
+ * found in review via a real DRPP capture
+ * (samples/mla-to-ppa-event-envelopes.md's Transaction 5, documented there
+ * as "a real, naturally-occurring variant, not an injected fault") where
+ * the payer carries only `partyIdInfo`, no `personalInfo` and no `name` at
+ * all - both documented sources genuinely absent, not just undecomposable.
+ */
+export function resolveDebtorName(body: unknown): string | undefined {
+  return readString(body, ['payer', 'partyIdInfo', 'partyIdentifier']);
+}
+
 export interface Money {
   Amt: number;
   Ccy: string;
@@ -130,13 +145,19 @@ export function buildAccount(msisdn: string, displayName: string): Pacs008Messag
 }
 
 /**
- * Only one confirmed `{scenario, initiatorType} → Purp.Cd` mapping exists
- * (FSD §7's worked example: `TRANSFER`/`CONSUMER` → `MP2P`) - there is no
- * general translation table in the FSD, so anything outside that one
- * combination is left unmapped (`Purp` omitted) and flagged, rather than
- * guessed at.
+ * `{scenario, initiatorType} → Purp.Cd`, per `markdowns/03_pacs008_mapping.md`'s
+ * confirmed table: `TRANSFER`/`CONSUMER` → `MP2P`, `TRANSFER`/`BUSINESS` →
+ * `MP2B`. `DEPOSIT`/`WITHDRAWAL`/`PAYMENT`/`REFUND` are explicitly flagged
+ * there as "TBD - not exercised by the golden path; do not guess", so those
+ * stay unmapped (`Purp` omitted) and logged, same as before.
+ *
+ * Found in review: the `BUSINESS` row was missing here even though the
+ * mapping doc already had it - every one of the `samples/` doc's five real
+ * DRPP captures carries `initiatorType: BUSINESS`, so all five fell into
+ * the "no confirmed mapping" branch and dead-lettered on missing `Purp`,
+ * despite the mapping being already documented and not actually unconfirmed.
  */
-const CONFIRMED_PURPOSE_CODES: Readonly<Record<string, string>> = { 'TRANSFER|CONSUMER': 'MP2P' };
+const CONFIRMED_PURPOSE_CODES: Readonly<Record<string, string>> = { 'TRANSFER|CONSUMER': 'MP2P', 'TRANSFER|BUSINESS': 'MP2B' };
 
 export function resolvePurposeCode(
   scenario: string | undefined,

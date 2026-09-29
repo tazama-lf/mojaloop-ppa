@@ -15,6 +15,7 @@ import {
   readMoney,
   readString,
   resolveChrgBr,
+  resolveDebtorName,
   resolvePurposeCode,
   resolveSttlmMtd,
   type Pin,
@@ -130,7 +131,16 @@ export function buildPacs008(envelope: Pick<EventEnvelope, 'id' | 'body'>, state
     );
   }
 
-  const payerName = readComplexName(quote, ['payer', 'personalInfo', 'complexName']) ?? '';
+  // D10 (markdowns/03_pacs008_mapping.md): Dbtr.Nm joins complexName's firstName/middleName/lastName,
+  // falling back to payer.name. Found in review: real captures (samples/mla-to-ppa-event-envelopes.md)
+  // send complexName as one opaque PII-tokenized string, not the {firstName,middleName,lastName}
+  // object - readComplexName can't decompose that, so Dbtr.Nm/InitgPty came out empty and the message
+  // dead-lettered on the field-completeness check, even though payer.name was there the whole time.
+  const payerName =
+    readComplexName(quote, ['payer', 'personalInfo', 'complexName']) ??
+    readString(quote, ['payer', 'name']) ??
+    resolveDebtorName(quote) ??
+    '';
   const payerBirthDt = readString(quote, ['payer', 'personalInfo', 'dateOfBirth']);
   const payerMsisdn = ilp.payerMsisdn ?? readString(quote, ['payer', 'partyIdInfo', 'partyIdentifier']) ?? '';
   const payerDisplayName = readString(quote, ['payer', 'name']) ?? payerName;
@@ -142,11 +152,18 @@ export function buildPacs008(envelope: Pick<EventEnvelope, 'id' | 'body'>, state
   const payerFsp = readString(body, ['payerFsp']) ?? '';
   const payeeFsp = readString(body, ['payeeFsp']) ?? '';
   const payeeFspFee = readMoney(quoteCallback, ['payeeFspFee']);
-  const sttlmMtd = resolveSttlmMtd(quoteCallback);
-  const chrgBr = resolveChrgBr(quoteCallback);
+  // Both fall back per markdowns/03_pacs008_mapping.md's documented rule (SttlmMtd -> "CLRG",
+  // ChrgBr -> "SLEV") rather than omitting the field - found in review: none of the samples/ doc's
+  // five real DRPP captures carry an extensionList at all, so both were always omitted, and both
+  // are schema-required, so every one of those five dead-lettered on this alone.
+  const sttlmMtd = resolveSttlmMtd(quoteCallback) ?? 'CLRG';
+  const chrgBr = resolveChrgBr(quoteCallback) ?? 'SLEV';
   const expiration = readString(body, ['expiration']);
   const purposeCode = resolvePurposeCode(readString(quote, ['transactionType', 'scenario']), authoritativeInitiatorType, envelope.id);
-  const note = readString(quote, ['note']);
+  // Defaults to "" per the same mapping doc's documented rule ("`""` if absent") rather than
+  // omitting RmtInf entirely - schema-required, and none of the samples/ doc's real captures carry
+  // a `note` field.
+  const note = readString(quote, ['note']) ?? '';
 
   return {
     TxTp: 'pacs.008.001.10',
@@ -155,13 +172,13 @@ export function buildPacs008(envelope: Pick<EventEnvelope, 'id' | 'body'>, state
         MsgId: pin.msgId,
         CreDtTm: pin.creDtTm,
         NbOfTxs: 1,
-        ...(sttlmMtd === undefined ? {} : { SttlmInf: { SttlmMtd: sttlmMtd } }),
+        SttlmInf: { SttlmMtd: sttlmMtd },
       },
       CdtTrfTxInf: {
         PmtId: { InstrId: envelope.id, EndToEndId: ilp.transactionId ?? '' },
         IntrBkSttlmAmt: { Amt: settlementAmount },
         ...(instdAmt === undefined ? {} : { InstdAmt: { Amt: instdAmt } }),
-        ...(chrgBr === undefined ? {} : { ChrgBr: chrgBr }),
+        ChrgBr: chrgBr,
         ...(xchgRate === undefined ? {} : { XchgRate: xchgRate }),
         ...(payeeFspFee === undefined ? {} : { ChrgsInf: { Amt: payeeFspFee, Agt: { FinInstnId: { ClrSysMmbId: { MmbId: payeeFsp } } } } }),
         InitgPty: buildPacs008Party(payerName, payerBirthDt, payerMsisdn),
@@ -174,7 +191,7 @@ export function buildPacs008(envelope: Pick<EventEnvelope, 'id' | 'body'>, state
         ...(purposeCode === undefined ? {} : { Purp: { Cd: purposeCode } }),
       },
       RgltryRptg: { Dtls: { Tp: 'BALANCE OF PAYMENTS', Cd: '100' } },
-      ...(note === undefined ? {} : { RmtInf: { Ustrd: note } }),
+      RmtInf: { Ustrd: note },
       SplmtryData: {
         Envlp: {
           Doc: {
@@ -187,7 +204,22 @@ export function buildPacs008(envelope: Pick<EventEnvelope, 'id' | 'body'>, state
   };
 }
 
-const TRANSFER_STATE_TO_TX_STS: Readonly<Record<string, TxSts>> = { COMMITTED: 'ACSC', ABORTED: 'RJCT', RESERVED: 'ACSP' };
+const TRANSFER_STATE_TO_TX_STS: Readonly<Record<string, TxSts>> = {
+  COMMITTED: 'ACSC',
+  ABORTED: 'RJCT',
+  RESERVED: 'ACSP',
+  // ISO-egress shorthand codes - found in review via samples/mla-to-ppa-event-envelopes.md's real
+  // DRPP captures: the TRANSFER callback's real body is the same ISO-transformed egress shape
+  // FXTRANSFER's callback already uses (`TxInfAndSts.TxSts`, not `body.transferState` -
+  // classification.service.ts's `extractDirectAnchor` doc comment already flagged this wire
+  // duality for FXTRANSFER; TRANSFER turns out to carry it too). Only `COMM`/`RESV` observed
+  // (golden path only, no error capture in this set) - mapped by direct analogy to the
+  // FSPIOP-native codes above (COMM~COMMITTED, RESV~RESERVED), same caveat
+  // `04_pacs002_mapping.md`'s own Row 7 already flags: the rejected/error path is
+  // spec-derived, not sample-verified, so no ABORTED-equivalent shorthand is guessed here.
+  COMM: 'ACSC',
+  RESV: 'ACSP',
+};
 
 /**
  * FSD §6.5.3: `COMMITTED → ACSC`, not `ACCC` - `COMMITTED` confirms
@@ -208,6 +240,20 @@ function translateTxSts(transferState: string | undefined, envelopeId: string): 
     );
   }
   return txSts;
+}
+
+/**
+ * `transferState` (FSPIOP-native, `body.transferState`) or the ISO-egress
+ * shape's `TxInfAndSts.TxSts` - whichever the real body carries. See
+ * `TRANSFER_STATE_TO_TX_STS`'s doc comment for why both exist.
+ */
+function readTransferState(body: unknown): string | undefined {
+  return readString(body, ['transferState']) ?? readString(body, ['TxInfAndSts', 'TxSts']);
+}
+
+/** `completedTimestamp` (FSPIOP-native) or the ISO-egress shape's `TxInfAndSts.PrcgDt.DtTm`. */
+function readCompletedTimestamp(body: unknown): string | undefined {
+  return readString(body, ['completedTimestamp']) ?? readString(body, ['TxInfAndSts', 'PrcgDt', 'DtTm']);
 }
 
 /**
@@ -255,12 +301,12 @@ export function buildPacs002(
     );
   }
 
-  const txSts = isError ? 'RJCT' : translateTxSts(readString(envelope.body, ['transferState']), envelope.id);
+  const txSts = isError ? 'RJCT' : translateTxSts(readTransferState(envelope.body), envelope.id);
   const { OrgnlInstrId, OrgnlEndToEndId } = resolveOriginalIds(state, envelope.id);
   const instgAgtMmbId = envelope['fspiop-source'];
   const instdAgtMmbId = envelope['fspiop-destination'] ?? '';
   const payeeFspFee = isError ? undefined : readMoney(state.quoteCallback, ['payeeFspFee']);
-  const completedTimestamp = isError ? undefined : readString(envelope.body, ['completedTimestamp']);
+  const completedTimestamp = isError ? undefined : readCompletedTimestamp(envelope.body);
 
   return {
     TxTp: 'pacs.002.001.12',

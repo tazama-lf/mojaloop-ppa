@@ -109,6 +109,21 @@ Every QUOTE request that carries a genuine FX leg now reaches TMS as
 pain.001 and pain.013 both; one with no FX leg is discarded, by design,
 not dead-lettered.
 
+That pass was verified only against the FSD §7 worked example and the
+synthetic `ingress-examples.ts` fixtures, both of which happen to carry
+every optional field the mapping reads. `samples/mla-to-ppa-event-envelopes.md`
+(five real DRPP Kafka captures) showed real traffic still dead-lettering
+on further fields with no confirmed mapping or fallback actually wired up,
+several of them already documented in `markdowns/03_pacs008_mapping.md` -
+see that section's own addendum under Todos for the fixes (`Purp.Cd` for
+`TRANSFER`/`BUSINESS`, `SttlmInf`/`ChrgBr`/`RmtInf` fallbacks on pacs.008,
+`Dbtr.Nm` falling back to `payer.name` then the payer's own MSISDN when
+`complexName` can't be decomposed or is absent entirely, and `pacs.002`'s
+`TxSts`/`AccptncDtTm` reading the real ISO-egress callback shape). That
+addendum's own regression tests were then confirmed against a full replay
+of all 40 real envelopes from a re-exported copy of the same doc carrying
+complete `ilpPacket` bytes - every one now reaches TMS.
+
 ## Architecture
 
 ```
@@ -766,6 +781,20 @@ Before this pass, real QUOTE traffic dead-lettered at local validation for both 
   4. **`Cdtr.MrchntClssfctnCd`** when the quote's payee has no `merchantClassificationCode` - extended from item 3 by the same "Blank is fine" reasoning (flagged to the FSD owner as an assumption, not separately asked); also defaults to `BLANK`
 
   Small choices made without asking, still easy to revisit: `ReqdExctnDt.DtTm` on pain.013 falls back to PPA's own pinned `CreDtTm` if the callback lacks `GrpHdr.CreDtTm`; `DbtrFinSvcsPrvdrFees.Ccy` uses the request amount's currency; a payer with no date of birth gets pacs.008's `1900-01-01` sentinel
+
+#### Addendum — Real DRPP Captures Still Dead-Lettered, Despite the Above (Found via `samples/mla-to-ppa-event-envelopes.md`)
+
+The pass above was verified only against the FSD §7 worked example and the synthetic `ingress-examples.ts` fixtures - both of which happen to carry every optional field this mapping reads. `samples/mla-to-ppa-event-envelopes.md` (five real DRPP Kafka captures, 11-13 Aug 2026, all 40 envelopes fed through the real local MLA) showed all five still dead-lettering, every message type, zero reaching TMS - a materially different, more realistic input shape the earlier pass never saw. Confirmed root cause against each field's own row in `markdowns/03_pacs008_mapping.md`/`01_pain001_mapping.md` (the mapping doc was already correct; the code just didn't implement four of its documented rules) plus one further gap that document doesn't cover at all:
+
+- [x] **`Purp.Cd` for `TRANSFER`/`BUSINESS`** - `03_pacs008_mapping.md`'s own table already documents `TRANSFER`/`BUSINESS` → `MP2B` alongside the implemented `TRANSFER`/`CONSUMER` → `MP2P`; only the `CONSUMER` row had ever been added to `CONFIRMED_PURPOSE_CODES`. All five real captures carry `initiatorType: BUSINESS`, so all five fell into the "no confirmed mapping" branch and dead-lettered on missing `Purp` - a documented mapping the code simply never implemented, not a new decision
+- [x] **`SttlmInf.SttlmMtd` / `ChrgBr` on pacs.008** - same doc documents fallbacks (`"CLRG"` / `"SLEV"`) for when the quote callback carries no `extensionList` at all; the code read the extension but omitted the whole field on a miss instead of applying the documented fallback. None of the five real captures carry an `extensionList`
+- [x] **`RmtInf.Ustrd` on pacs.008** - same doc's documented rule: `""` if the quote request carries no `note`; the code omitted the whole `RmtInf` object instead. **Extended by direct analogy to pain.001's own `RmtInf.Ustrd`**, which reads the identical source field (`body.note`, same message) but has no fallback stated in its own doc (`01_pain001_mapping.md`) - applying the same `""` default there too rather than leaving it as a second, inconsistent gap
+- [x] **`Dbtr.Nm`/`InitgPty` on pacs.008 (D10)** - the mapping doc's own D10 rule: join `firstName middleName lastName` from `personalInfo.complexName`, falling back to `payer.name` when that doesn't resolve. The code read `payer.name` but wired that fallback to `DbtrAcct.Nm` instead of `Dbtr.Nm`/`InitgPty` - a real, not-hypothetical gap: every one of the five real captures sends `complexName` as a single opaque PII-tokenized string (MLA's own US-PII-01/02 tokenization), not the `{firstName, middleName, lastName}` object the golden-path fixture uses, so `Dbtr.Nm` came out empty and the message dead-lettered on the field-completeness check even though `payer.name` was present the whole time. **Extended by the same direct analogy to pain.001's own `Dbtr.Nm`/`InitgPty`**, built from the identical source field via the same shared `buildQuoteBlocks` helper
+- [x] Added regression tests locking in all four fixes on both pacs.008 and pain.001 (the two `RmtInf`/`Dbtr.Nm` extensions are pain.001-specific tests, since pain.013 has no `RmtInf` at all per its own doc and shares `buildQuoteBlocks`' `Dbtr.Nm` fix automatically); full verification loop (`tsc`, `eslint`, `prettier`, Jest) re-run clean, 256/256
+- [x] **Re-verified end to end against a re-exported copy of the same doc that includes the full `ilpPacket` bytes** (previously omitted for length): parsed all 40 real envelopes (5 transactions × 8) straight out of the markdown's own fenced JSON blocks and replayed each transaction through the real pipeline, in real corridor order. All 40 now reach `completed` and dispatch to TMS - zero dead-letters, up from zero-of-forty before this pass. That replay surfaced two further real gaps the field-by-field review alone hadn't caught, both fixed and covered by regression tests:
+  - **`TxSts`/`AccptncDtTm` on pacs.002** - the real TRANSFER callback body is the same ISO-egress shape (`{GrpHdr, TxInfAndSts}`) `classification.service.ts`'s `extractDirectAnchor` had already flagged as FXTRANSFER's callback shape ("a single Kafka record can carry both...representations"); TRANSFER turns out to carry it too, not the FSPIOP-native `transferState`/`completedTimestamp` the golden-path fixture uses. `readTransferState`/`readCompletedTimestamp` now check both shapes; `TRANSFER_STATE_TO_TX_STS` gained the two ISO-egress codes actually observed (`COMM`→`ACSC`, `RESV`→`ACSP`, by direct analogy to the FSPIOP codes already mapped) - no `ABORTED`-equivalent guessed, since none appears in this golden-path-only capture set (same caveat `04_pacs002_mapping.md`'s own Row 7 already flags for the error path)
+  - **`Dbtr.Nm`/`InitgPty` when the payer has neither `complexName` nor `name` at all** - Transaction 5's own note flags this as "a real, naturally-occurring variant, not an injected fault." New `resolveDebtorName` degrades to the payer's MSISDN as the final fallback, mirroring the payee's own already-confirmed MSISDN degrade (`resolveCreditorName`, FSD Open Item #4) - same reasoning, mirrored side, on both pacs.008 and pain.001 (shared `buildQuoteBlocks`)
+  - Full verification loop (`tsc`, `eslint`, `prettier`, Jest) re-run clean, 259/259
 
 ## Scripts
 

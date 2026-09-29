@@ -14,6 +14,7 @@ import {
   readString,
   resolveChrgBr,
   resolveCreditorName,
+  resolveDebtorName,
   resolvePurposeCode,
   type Pin,
 } from './translation-helpers.js';
@@ -59,7 +60,14 @@ function buildQuoteBlocks(
   cdtrAcct: QuoteTxInf['CdtrAcct'];
   cdtrAgt: QuoteTxInf['CdtrAgt'];
 } {
-  const payerName = readComplexName(quote, ['payer', 'personalInfo', 'complexName']) ?? '';
+  // D10 (markdowns/03_pacs008_mapping.md), extended by analogy - same source field, same rule, same
+  // gap as pacs.008's own Dbtr.Nm: real captures send complexName as one opaque PII-tokenized string,
+  // not the {firstName,middleName,lastName} object, so this must fall back to payer.name too.
+  const payerName =
+    readComplexName(quote, ['payer', 'personalInfo', 'complexName']) ??
+    readString(quote, ['payer', 'name']) ??
+    resolveDebtorName(quote) ??
+    '';
   const payerBirthDt = readString(quote, ['payer', 'personalInfo', 'dateOfBirth']);
   const payerMsisdn = readString(quote, ['payer', 'partyIdInfo', 'partyIdentifier']) ?? '';
   const payerDisplayName = readString(quote, ['payer', 'name']) ?? payerName;
@@ -151,7 +159,11 @@ export function buildPain001(envelope: Pick<EventEnvelope, 'id' | 'body'>, state
   const blocks = buildQuoteBlocks(body, envelope.id, 'pain.001');
   const transactionType = buildQuoteTransactionType(body, envelope.id);
   const expiration = readString(body, ['expiration']);
-  const note = readString(body, ['note']);
+  // No documented fallback in 01_pain001_mapping.md's own Rule column (unlike pacs.008's explicit
+  // "" if absent), but it's the identical source field (body.note, msg 10, same "Copied" provenance)
+  // and schema-required - extending pacs.008's documented fallback by direct analogy, not a separate
+  // guess. Found in review: real captures (samples/mla-to-ppa-event-envelopes.md) never carry `note`.
+  const note = readString(body, ['note']) ?? '';
   const initiatorType = readString(body, ['transactionType', 'initiatorType']);
   const payeeMerchantCode = readString(body, ['payee', 'merchantClassificationCode']);
   const [firstName, middleName, lastName] = ['firstName', 'middleName', 'lastName'].map((part) =>
@@ -180,7 +192,7 @@ export function buildPain001(envelope: Pick<EventEnvelope, 'id' | 'body'>, state
           CdtrAcct: blocks.cdtrAcct,
           ...(transactionType.Purp === undefined ? {} : { Purp: transactionType.Purp }),
           RgltryRptg: REGULATORY_REPORTING,
-          ...(note === undefined ? {} : { RmtInf: { Ustrd: note } }),
+          RmtInf: { Ustrd: note },
           SplmtryData: {
             Envlp: {
               Doc: {

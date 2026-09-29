@@ -79,7 +79,8 @@ export interface Pain001Message {
         CdtrAcct: Pacs008Account;
         Purp?: { Cd: string };
         RgltryRptg: { Dtls: { Tp: 'BALANCE OF PAYMENTS'; Cd: '100' } };
-        RmtInf?: { Ustrd: string };
+        /** The quote request's own `note`, or `""` when absent - extended by analogy from pacs.008's documented fallback for the identical source field (01_pain001_mapping.md doesn't itself state a Rule). */
+        RmtInf: { Ustrd: string };
         SplmtryData: {
           Envlp: {
             Doc: {
@@ -123,7 +124,8 @@ export interface Pacs008Message {
       CreDtTm: string;
       // eslint-disable-next-line @typescript-eslint/no-magic-numbers -- a type-level literal (always exactly 1, FSD §6.5's AC), not a runtime magic number
       NbOfTxs: 1;
-      SttlmInf?: { SttlmMtd: string };
+      /** From the cached Quote callback's `ext[GrpHdr.SttlmInf.SttlmMtd]`, or `"CLRG"` (markdowns/03_pacs008_mapping.md's documented fallback) when the callback carries no extensionList at all. */
+      SttlmInf: { SttlmMtd: string };
     };
     CdtTrfTxInf: {
       /** `transferId` (InstrId) / decoded ILP `transactionId` (EndToEndId). */
@@ -132,8 +134,8 @@ export interface Pacs008Message {
       IntrBkSttlmAmt: { Amt: { Amt: number; Ccy: string } };
       /** Cached FX quote's `sourceAmount` (payer currency) - absent (whole `InstdAmt` omitted) for a domestic-currency transfer, same reasoning as pain.001's `EqvtAmt`. */
       InstdAmt?: { Amt: { Amt: number; Ccy: string } };
-      /** From the cached Quote callback - absent (degraded) if the callback never cached. */
-      ChrgBr?: string;
+      /** From the cached Quote callback's `ext[CdtTrfTxInf.ChrgBr]`, or `"SLEV"` (markdowns/03_pacs008_mapping.md's documented fallback) when the callback carries no extensionList at all. */
+      ChrgBr: string;
       /** Derived `sourceAmount ÷ IntrBkSttlmAmt`, as a string per Tazama's real interface (§7's sample: `"60"`, not `60`). */
       XchgRate?: string;
       ChrgsInf?: { Amt: { Amt: number; Ccy: string }; Agt: { FinInstnId: { ClrSysMmbId: { MmbId: string } } } };
@@ -149,7 +151,8 @@ export interface Pacs008Message {
     };
     /** Constant per FSD §6.5.1 - not derived from any event field. */
     RgltryRptg: { Dtls: { Tp: 'BALANCE OF PAYMENTS'; Cd: '100' } };
-    RmtInf?: { Ustrd: string };
+    /** The quote request's own `note`, or `""` (markdowns/03_pacs008_mapping.md's documented fallback) when absent - schema-required, so never omitted outright. */
+    RmtInf: { Ustrd: string };
     SplmtryData: {
       Envlp: {
         Doc: {
