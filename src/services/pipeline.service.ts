@@ -264,7 +264,7 @@ async function handlePacs002(envelope: EventEnvelope, state: TransactionState, d
     return;
   }
 
-  const pin = await resolvePacs002Pin(resolvedState.key, envelope.correlationId, resolvedState);
+  const pin = await resolvePacs002Pin(resolvedState.key, envelope.correlationId, resolvedState, envelope);
   const message = buildPacs002(envelope, resolvedState, pin);
   const result = validatePacs002(message, envelope.id);
   if (!result.valid) {

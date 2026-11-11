@@ -440,7 +440,8 @@ describe('translation.service', () => {
       expect(tx.CdtTrfTxInf.CdtrAcct).toEqual({ Id: { Othr: [{ Id: '16665551001', SchmeNm: { Prtry: 'MSISDN' } }] }, Nm: '16665551001' });
       expect(tx.CdtTrfTxInf.Cdtr.Id.PrvtId.DtAndPlcOfBirth).toEqual({ BirthDt: '1900-01-01', CityOfBirth: 'Unknown', CtryOfBirth: 'ZZ' });
       // Purp.Cd resolves from the quote request's authoritative CONSUMER, not the ILP packet's advisory BUSINESS.
-      expect(tx.CdtTrfTxInf.Purp).toEqual({ Cd: 'MP2P' });
+      // Purp.Prtry also passes the raw scenario through for downstream rules that need to branch per Mojaloop scenario.
+      expect(tx.CdtTrfTxInf.Purp).toEqual({ Cd: 'MP2P', Prtry: 'TRANSFER' });
       expect(tx.RgltryRptg).toEqual({ Dtls: { Tp: 'BALANCE OF PAYMENTS', Cd: '100' } });
       expect(tx.RmtInf).toEqual({ Ustrd: 'test' });
       expect(tx.SplmtryData.Envlp.Doc).toEqual({ Xprtn: '2025-10-13T13:15:10.546Z', InitgPty: { Glctn: { Lat: '0', Long: '0' } } });
@@ -493,7 +494,19 @@ describe('translation.service', () => {
       });
       const message = buildPacs008(envelope, state, { msgId: 'msg-3', creDtTm: 'ts' });
 
-      expect(message.FIToFICstmrCdtTrf.CdtTrfTxInf.Purp).toEqual({ Cd: 'MP2B' });
+      expect(message.FIToFICstmrCdtTrf.CdtTrfTxInf.Purp).toEqual({ Cd: 'MP2B', Prtry: 'TRANSFER' });
+    });
+
+    it('emits Purp.Prtry with the raw scenario when the scenario has no confirmed ISO Cd mapping (WITHDRAWAL/PAYMENT/DEPOSIT/REFUND) - lets downstream rules branch on scenario without guessing an ISO Cd', () => {
+      const envelope = { id: '01K7EV9TNQ1VKX84N0GSQH6MDD', body: transferPrepareBody };
+      const state = baseState({
+        quote: { ...quoteRequestBody, transactionType: { scenario: 'WITHDRAWAL', initiator: 'PAYER', initiatorType: 'BUSINESS' } },
+        quoteCallback: quoteCallbackBody,
+        fxQuoteCallback: fxQuoteCallbackBody,
+      });
+      const message = buildPacs008(envelope, state, { msgId: 'msg-3', creDtTm: 'ts' });
+
+      expect(message.FIToFICstmrCdtTrf.CdtTrfTxInf.Purp).toEqual({ Prtry: 'WITHDRAWAL' });
     });
 
     it("falls back to payer.name for Dbtr.Nm/InitgPty when personalInfo.complexName can't be decomposed into name parts (D10, markdowns/03_pacs008_mapping.md) - real DRPP captures send it as one opaque PII-tokenized string", () => {
@@ -652,6 +665,36 @@ describe('translation.service', () => {
       const existing = { msgId: 'already-pinned-002', creDtTm: '2020-01-01T00:00:00.000Z' };
       const pin = await resolvePacs002Pin('anchor-existing-002', 'corr-1', baseState({ pacs002Pin: existing }));
       expect(pin).toEqual(existing);
+    });
+
+    it('prefers the inbound callback envelope body.GrpHdr.CreDtTm over new Date() when present (keeps downstream time-window rules accurate during UAT replay)', async () => {
+      const envelope = {
+        msgType: 'callback',
+        eventType: 'TRANSFER',
+        id: 'any-transfer-id',
+        correlationId: 'corr-cre-dt-tm',
+        'fspiop-source': 'any',
+        body: { GrpHdr: { CreDtTm: '2026-11-10T06:00:06.557Z' } },
+        timestamp: '2026-11-11T10:22:01.654Z',
+      } as unknown as Parameters<typeof resolvePacs002Pin>[3];
+      const pin = await resolvePacs002Pin('anchor-authored-002', 'corr-cre-dt-tm', baseState({}), envelope);
+      expect(pin.creDtTm).toBe('2026-11-10T06:00:06.557Z');
+    });
+
+    it('falls back to new Date() when the envelope has no body.GrpHdr.CreDtTm (preserves current behaviour for unusual callback shapes)', async () => {
+      const envelope = {
+        msgType: 'callback',
+        eventType: 'TRANSFER',
+        id: 'any-transfer-id',
+        correlationId: 'corr-no-cre-dt-tm',
+        'fspiop-source': 'any',
+        body: {},
+        timestamp: '2026-11-11T10:22:01.654Z',
+      } as unknown as Parameters<typeof resolvePacs002Pin>[3];
+      const before = Date.now();
+      const pin = await resolvePacs002Pin('anchor-fallback-002', 'corr-no-cre-dt-tm', baseState({}), envelope);
+      const pinned = Date.parse(pin.creDtTm);
+      expect(pinned).toBeGreaterThanOrEqual(before);
     });
   });
 });

@@ -32,29 +32,62 @@ export { buildPain001, buildPain013 } from './quote-translation.service.js';
  * (`pain001Pin`, `pain013Pin`, ...) - see `interfaces/correlation.ts`'s doc
  * comment for why this isn't a shared map.
  */
-async function resolvePin(field: MergeableField, existing: Pin | undefined, anchor: string, correlationId: string): Promise<Pin> {
-  if (existing !== undefined) return existing;
-  const pin: Pin = { msgId: ulid(), creDtTm: new Date().toISOString() };
+interface ResolvePinArgs {
+  field: MergeableField;
+  existing: Pin | undefined;
+  anchor: string;
+  correlationId: string;
+  authoredCreDtTm?: string;
+}
+
+async function resolvePin(args: ResolvePinArgs): Promise<Pin> {
+  if (args.existing !== undefined) return args.existing;
+  const pin: Pin = { msgId: ulid(), creDtTm: args.authoredCreDtTm ?? new Date().toISOString() };
   // `mergeState` takes a plain `Record<string, unknown>` payload; spreading rather than
   // passing `pin` directly avoids widening `Pin` itself to carry an index signature.
-  await mergeState(anchor, correlationId, field, { ...pin });
+  await mergeState(args.anchor, args.correlationId, args.field, { ...pin });
   return pin;
 }
 
+// For pacs.002 the inbound TRANSFER callback body carries the counterparty's
+// authored GrpHdr.CreDtTm already in ISO 20022 shape. Prefer that over
+// new Date() so the stamped pacs.002 reflects the real settlement time the
+// counterparty asserted, not PPA's own ingestion time. This matters for
+// time-window rules (010, 017, 076) that key their histograms on CreDtTm;
+// using ingestion time collapses the baseline to a single bucket during
+// Kafka replay. Falls back to new Date() when the field is missing or not
+// a string, preserving current behaviour for callbacks that don't carry it.
+function readAuthoredPacs002CreDtTm(envelope: EventEnvelope | undefined): string | undefined {
+  const body = envelope?.body as { GrpHdr?: { CreDtTm?: unknown } } | undefined;
+  const cre = body?.GrpHdr?.CreDtTm;
+  return typeof cre === 'string' ? cre : undefined;
+}
+
 export async function resolvePain001Pin(anchor: string, correlationId: string, state: TransactionState): Promise<Pin> {
-  return await resolvePin('pain001Pin', state.pain001Pin, anchor, correlationId);
+  return await resolvePin({ field: 'pain001Pin', existing: state.pain001Pin, anchor, correlationId });
 }
 
 export async function resolvePain013Pin(anchor: string, correlationId: string, state: TransactionState): Promise<Pin> {
-  return await resolvePin('pain013Pin', state.pain013Pin, anchor, correlationId);
+  return await resolvePin({ field: 'pain013Pin', existing: state.pain013Pin, anchor, correlationId });
 }
 
 export async function resolvePacs008Pin(anchor: string, correlationId: string, state: TransactionState): Promise<Pin> {
-  return await resolvePin('pacs008Pin', state.pacs008Pin, anchor, correlationId);
+  return await resolvePin({ field: 'pacs008Pin', existing: state.pacs008Pin, anchor, correlationId });
 }
 
-export async function resolvePacs002Pin(anchor: string, correlationId: string, state: TransactionState): Promise<Pin> {
-  return await resolvePin('pacs002Pin', state.pacs002Pin, anchor, correlationId);
+export async function resolvePacs002Pin(
+  anchor: string,
+  correlationId: string,
+  state: TransactionState,
+  envelope?: EventEnvelope,
+): Promise<Pin> {
+  return await resolvePin({
+    field: 'pacs002Pin',
+    existing: state.pacs002Pin,
+    anchor,
+    correlationId,
+    authoredCreDtTm: readAuthoredPacs002CreDtTm(envelope),
+  });
 }
 
 /**
@@ -159,7 +192,15 @@ export function buildPacs008(envelope: Pick<EventEnvelope, 'id' | 'body'>, state
   const sttlmMtd = resolveSttlmMtd(quoteCallback) ?? 'CLRG';
   const chrgBr = resolveChrgBr(quoteCallback) ?? 'SLEV';
   const expiration = readString(body, ['expiration']);
-  const purposeCode = resolvePurposeCode(readString(quote, ['transactionType', 'scenario']), authoritativeInitiatorType, envelope.id);
+  // scenario is the raw Mojaloop transactionType.scenario string (TRANSFER,
+  // PAYMENT, WITHDRAWAL, DEPOSIT, REFUND). purposeCode is the ISO 20022 Cd
+  // we can derive from (scenario, initiatorType) when there's a confirmed
+  // mapping; outside the confirmed MP2P/MP2B pair it stays undefined.
+  // Downstream rules (e.g. rule-078) that want to branch per-scenario read
+  // Purp.Prtry; downstream consumers that want the confirmed ISO code read
+  // Purp.Cd. Emitting both when both are known lets either reader work.
+  const scenario = readString(quote, ['transactionType', 'scenario']);
+  const purposeCode = resolvePurposeCode(scenario, authoritativeInitiatorType, envelope.id);
   // Defaults to "" per the same mapping doc's documented rule ("`""` if absent") rather than
   // omitting RmtInf entirely - schema-required, and none of the samples/ doc's real captures carry
   // a `note` field.
@@ -188,7 +229,14 @@ export function buildPacs008(envelope: Pick<EventEnvelope, 'id' | 'body'>, state
         CdtrAgt: { FinInstnId: { ClrSysMmbId: { MmbId: payeeFsp } } },
         Cdtr: buildPacs008Party(payeeMsisdn, undefined, payeeMsisdn),
         CdtrAcct: buildAccount(payeeMsisdn, payeeMsisdn),
-        ...(purposeCode === undefined ? {} : { Purp: { Cd: purposeCode } }),
+        ...(purposeCode !== undefined || scenario !== undefined
+          ? {
+              Purp: {
+                ...(purposeCode === undefined ? {} : { Cd: purposeCode }),
+                ...(scenario === undefined ? {} : { Prtry: scenario }),
+              },
+            }
+          : {}),
       },
       RgltryRptg: { Dtls: { Tp: 'BALANCE OF PAYMENTS', Cd: '100' } },
       RmtInf: { Ustrd: note },
