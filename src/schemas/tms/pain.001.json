@@ -470,11 +470,13 @@
                 "Purp": {
                   "type": "object",
                   "properties": {
-                    "Cd": {
-                      "type": "string"
-                    }
+                    "Cd": { "type": "string" },
+                    "Prtry": { "type": "string" }
                   },
-                  "required": ["Cd"]
+                  "anyOf": [
+                    { "required": ["Cd"] },
+                    { "required": ["Prtry"] }
+                  ]
                 },
                 "RgltryRptg": {
                   "type": "object",
@@ -581,7 +583,6 @@
                 "CdtrAgt",
                 "Cdtr",
                 "CdtrAcct",
-                "Purp",
                 "RgltryRptg",
                 "RmtInf",
                 "SplmtryData"

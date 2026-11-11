@@ -91,14 +91,28 @@ function buildQuoteBlocks(
   };
 }
 
-/** `PmtTpInf`/`Purp`, both derived from the quote request's `transactionType` - `Purp` omitted (not guessed) when no confirmed mapping exists, same rule as pacs.008. */
+/**
+ * `PmtTpInf`/`Purp`, both derived from the quote request's `transactionType`.
+ * `Purp.Cd` is emitted only when (scenario, initiatorType) hits a confirmed
+ * ISO mapping; `Purp.Prtry` is emitted whenever scenario is present, so
+ * downstream rules can branch on the raw Mojaloop scenario string even for
+ * WITHDRAWAL/PAYMENT/REFUND/DEPOSIT which have no confirmed Cd. Same pattern
+ * as pacs.008's Purp construction.
+ */
 function buildQuoteTransactionType(quote: unknown, envelopeId: string): { PmtTpInf: QuoteTxInf['PmtTpInf']; Purp?: QuoteTxInf['Purp'] } {
   const scenario = readString(quote, ['transactionType', 'scenario']);
   const initiatorType = readString(quote, ['transactionType', 'initiatorType']);
   const purposeCode = resolvePurposeCode(scenario, initiatorType, envelopeId);
+  const purp =
+    purposeCode === undefined && scenario === undefined
+      ? undefined
+      : {
+          ...(purposeCode === undefined ? {} : { Cd: purposeCode }),
+          ...(scenario === undefined ? {} : { Prtry: scenario }),
+        };
   return {
     PmtTpInf: { CtgyPurp: { Prtry: [scenario, initiatorType].filter(isString).join(' ') } },
-    ...(purposeCode === undefined ? {} : { Purp: { Cd: purposeCode } }),
+    ...(purp === undefined ? {} : { Purp: purp }),
   };
 }
 

@@ -132,7 +132,7 @@ describe('translation.service', () => {
               CdtrAgt: { FinInstnId: { ClrSysMmbId: { MmbId: 'test-zmw-dfsp' } } },
               Cdtr: payeeParty,
               CdtrAcct: { Id: { Othr: [{ Id: '16665551001', SchmeNm: { Prtry: 'MSISDN' } }] }, Nm: '16665551001' },
-              Purp: { Cd: 'MP2P' },
+              Purp: { Cd: 'MP2P', Prtry: 'TRANSFER' },
               RgltryRptg: { Dtls: { Tp: 'BALANCE OF PAYMENTS', Cd: '100' } },
               RmtInf: { Ustrd: 'test' },
               SplmtryData: {
@@ -293,7 +293,7 @@ describe('translation.service', () => {
         PmtTpInf: { CtgyPurp: { Prtry: 'TRANSFER CONSUMER' } },
         ChrgBr: 'CRED',
         CdtrAgt: { FinInstnId: { ClrSysMmbId: { MmbId: 'test-zmw-dfsp' } } },
-        Purp: { Cd: 'MP2P' },
+        Purp: { Cd: 'MP2P', Prtry: 'TRANSFER' },
       });
       expect(request.PmtInf.CdtTrfTxInf.SplmtryData.Envlp.Doc).toEqual({
         PyeeRcvAmt: { Amt: { Amt: 1, Ccy: 'ZMW' } },

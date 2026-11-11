@@ -37,7 +37,7 @@ interface ResolvePinArgs {
   existing: Pin | undefined;
   anchor: string;
   correlationId: string;
-  authoredCreDtTm?: string;
+  authoredCreDtTm?: string | undefined;
 }
 
 async function resolvePin(args: ResolvePinArgs): Promise<Pin> {
@@ -63,6 +63,22 @@ function readAuthoredPacs002CreDtTm(envelope: EventEnvelope | undefined): string
   return typeof cre === 'string' ? cre : undefined;
 }
 
+// For pacs.008 the inbound TRANSFER request body doesn't carry a direct
+// GrpHdr.CreDtTm (it's a Mojaloop API-shape payload, not ISO). It does
+// carry `body.expiration` (and the ILP packet's own `expiration`), which
+// are the transfer's quote-expiration timestamp. For UAT replay the
+// EXPIRATION field preserves the relative spacing of consecutive
+// transactions (every TC's trigger has an expiration ~N seconds after the
+// pack's authored txn time, offset is consistent within a transaction),
+// so using it as the pacs.008 CreDtTm keeps time-window rules like rule-076
+// (which reads pacs.008 CreDtTm to compute gap-since-last) accurate.
+// Falls back to new Date() when expiration isn't on the envelope.
+function readAuthoredPacs008CreDtTm(envelope: EventEnvelope | undefined): string | undefined {
+  const body = envelope?.body as { expiration?: unknown } | undefined;
+  const exp = body?.expiration;
+  return typeof exp === 'string' ? exp : undefined;
+}
+
 export async function resolvePain001Pin(anchor: string, correlationId: string, state: TransactionState): Promise<Pin> {
   return await resolvePin({ field: 'pain001Pin', existing: state.pain001Pin, anchor, correlationId });
 }
@@ -71,8 +87,19 @@ export async function resolvePain013Pin(anchor: string, correlationId: string, s
   return await resolvePin({ field: 'pain013Pin', existing: state.pain013Pin, anchor, correlationId });
 }
 
-export async function resolvePacs008Pin(anchor: string, correlationId: string, state: TransactionState): Promise<Pin> {
-  return await resolvePin({ field: 'pacs008Pin', existing: state.pacs008Pin, anchor, correlationId });
+export async function resolvePacs008Pin(
+  anchor: string,
+  correlationId: string,
+  state: TransactionState,
+  envelope?: EventEnvelope,
+): Promise<Pin> {
+  return await resolvePin({
+    field: 'pacs008Pin',
+    existing: state.pacs008Pin,
+    anchor,
+    correlationId,
+    authoredCreDtTm: readAuthoredPacs008CreDtTm(envelope),
+  });
 }
 
 export async function resolvePacs002Pin(
