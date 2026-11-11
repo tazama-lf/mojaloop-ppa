@@ -219,15 +219,7 @@ export function buildPacs008(envelope: Pick<EventEnvelope, 'id' | 'body'>, state
   const sttlmMtd = resolveSttlmMtd(quoteCallback) ?? 'CLRG';
   const chrgBr = resolveChrgBr(quoteCallback) ?? 'SLEV';
   const expiration = readString(body, ['expiration']);
-  // scenario is the raw Mojaloop transactionType.scenario string (TRANSFER,
-  // PAYMENT, WITHDRAWAL, DEPOSIT, REFUND). purposeCode is the ISO 20022 Cd
-  // we can derive from (scenario, initiatorType) when there's a confirmed
-  // mapping; outside the confirmed MP2P/MP2B pair it stays undefined.
-  // Downstream rules (e.g. rule-078) that want to branch per-scenario read
-  // Purp.Prtry; downstream consumers that want the confirmed ISO code read
-  // Purp.Cd. Emitting both when both are known lets either reader work.
-  const scenario = readString(quote, ['transactionType', 'scenario']);
-  const purposeCode = resolvePurposeCode(scenario, authoritativeInitiatorType, envelope.id);
+  const purposeCode = resolvePurposeCode(readString(quote, ['transactionType', 'scenario']), authoritativeInitiatorType, envelope.id);
   // Defaults to "" per the same mapping doc's documented rule ("`""` if absent") rather than
   // omitting RmtInf entirely - schema-required, and none of the samples/ doc's real captures carry
   // a `note` field.
@@ -256,14 +248,7 @@ export function buildPacs008(envelope: Pick<EventEnvelope, 'id' | 'body'>, state
         CdtrAgt: { FinInstnId: { ClrSysMmbId: { MmbId: payeeFsp } } },
         Cdtr: buildPacs008Party(payeeMsisdn, undefined, payeeMsisdn),
         CdtrAcct: buildAccount(payeeMsisdn, payeeMsisdn),
-        ...(purposeCode !== undefined || scenario !== undefined
-          ? {
-              Purp: {
-                ...(purposeCode === undefined ? {} : { Cd: purposeCode }),
-                ...(scenario === undefined ? {} : { Prtry: scenario }),
-              },
-            }
-          : {}),
+        ...(purposeCode === undefined ? {} : { Purp: { Cd: purposeCode } }),
       },
       RgltryRptg: { Dtls: { Tp: 'BALANCE OF PAYMENTS', Cd: '100' } },
       RmtInf: { Ustrd: note },

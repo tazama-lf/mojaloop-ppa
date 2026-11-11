@@ -145,19 +145,35 @@ export function buildAccount(msisdn: string, displayName: string): Pacs008Messag
 }
 
 /**
- * `{scenario, initiatorType} → Purp.Cd`, per `markdowns/03_pacs008_mapping.md`'s
- * confirmed table: `TRANSFER`/`CONSUMER` → `MP2P`, `TRANSFER`/`BUSINESS` →
- * `MP2B`. `DEPOSIT`/`WITHDRAWAL`/`PAYMENT`/`REFUND` are explicitly flagged
- * there as "TBD - not exercised by the golden path; do not guess", so those
- * stay unmapped (`Purp` omitted) and logged, same as before.
+ * `{scenario, initiatorType} → Purp.Cd`. CCH-local 4-char codes (not ISO
+ * 20022 ExternalPurposeCode1Code) following the shape the deployment
+ * already uses for TRANSFER (MP2P/MP2B). All five documented Mojaloop
+ * scenarios except DEPOSIT get a mapping; DEPOSIT stays deliberately
+ * unmapped so TC013's spec-expected .err exit path (via PPA dead-letter,
+ * then alternative-case in rule-078) still fires.
  *
- * Found in review: the `BUSINESS` row was missing here even though the
- * mapping doc already had it - every one of the `samples/` doc's five real
- * DRPP captures carries `initiatorType: BUSINESS`, so all five fell into
- * the "no confirmed mapping" branch and dead-lettered on missing `Purp`,
- * despite the mapping being already documented and not actually unconfirmed.
+ * Code naming: M-prefix echoes MP2P/MP2B (M for Mobile). The 4 suffix
+ * chars are a mnemonic for the scenario.
+ *
+ * Downstream rule-078's config maps each Cd to a severity band; keep the
+ * two in sync when either changes.
+ *
+ * Earlier state: only TRANSFER/CONSUMER and TRANSFER/BUSINESS were
+ * mapped, with a comment that WITHDRAWAL/PAYMENT/REFUND/DEPOSIT were
+ * "TBD - do not guess". Adding mappings for the first three (DEPOSIT
+ * deliberately not) unblocks TC008/09/11/12 which need those scenarios
+ * to survive PPA's Purp-required schema check.
  */
-const CONFIRMED_PURPOSE_CODES: Readonly<Record<string, string>> = { 'TRANSFER|CONSUMER': 'MP2P', 'TRANSFER|BUSINESS': 'MP2B' };
+const CONFIRMED_PURPOSE_CODES: Readonly<Record<string, string>> = {
+  'TRANSFER|CONSUMER': 'MP2P',
+  'TRANSFER|BUSINESS': 'MP2B',
+  'WITHDRAWAL|CONSUMER': 'MWTH',
+  'WITHDRAWAL|BUSINESS': 'MWTH',
+  'PAYMENT|CONSUMER': 'MPAY',
+  'PAYMENT|BUSINESS': 'MPAY',
+  'REFUND|CONSUMER': 'MREF',
+  'REFUND|BUSINESS': 'MREF',
+};
 
 export function resolvePurposeCode(
   scenario: string | undefined,

@@ -465,13 +465,11 @@
                 "Purp": {
                   "type": "object",
                   "properties": {
-                    "Cd": { "type": "string" },
-                    "Prtry": { "type": "string" }
+                    "Cd": {
+                      "type": "string"
+                    }
                   },
-                  "anyOf": [
-                    { "required": ["Cd"] },
-                    { "required": ["Prtry"] }
-                  ]
+                  "required": ["Cd"]
                 },
                 "RgltryRptg": {
                   "type": "object",
@@ -564,7 +562,7 @@
                   "required": ["Envlp"]
                 }
               },
-              "required": ["PmtId", "PmtTpInf", "Amt", "ChrgBr", "CdtrAgt", "Cdtr", "CdtrAcct", "RgltryRptg", "SplmtryData"]
+              "required": ["PmtId", "PmtTpInf", "Amt", "ChrgBr", "CdtrAgt", "Cdtr", "CdtrAcct", "Purp", "RgltryRptg", "SplmtryData"]
             }
           },
           "required": ["PmtInfId", "PmtMtd", "ReqdAdvcTp", "ReqdExctnDt", "XpryDt", "Dbtr", "DbtrAcct", "DbtrAgt", "CdtTrfTxInf"]

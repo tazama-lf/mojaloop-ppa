@@ -77,7 +77,7 @@ export interface Pain001Message {
         CdtrAgt: IsoAgent;
         Cdtr: Pacs008Party;
         CdtrAcct: Pacs008Account;
-        Purp?: { Cd?: string; Prtry?: string };
+        Purp?: { Cd: string };
         RgltryRptg: { Dtls: { Tp: 'BALANCE OF PAYMENTS'; Cd: '100' } };
         /** The quote request's own `note`, or `""` when absent - extended by analogy from pacs.008's documented fallback for the identical source field (01_pain001_mapping.md doesn't itself state a Rule). */
         RmtInf: { Ustrd: string };
@@ -147,7 +147,7 @@ export interface Pacs008Message {
       Cdtr: Pacs008Party;
       CdtrAcct: Pacs008Account;
       /** Quote request's `transactionType`, authoritative over the decoded ILP packet's own advisory copy (FSD §7 - any discrepancy is logged, not silently resolved). */
-      Purp?: { Cd?: string; Prtry?: string };
+      Purp?: { Cd: string };
     };
     /** Constant per FSD §6.5.1 - not derived from any event field. */
     RgltryRptg: { Dtls: { Tp: 'BALANCE OF PAYMENTS'; Cd: '100' } };
@@ -234,7 +234,7 @@ export interface Pain013Message {
         CdtrAgt: IsoAgent;
         Cdtr: Pacs008Party;
         CdtrAcct: Pacs008Account;
-        Purp?: { Cd?: string; Prtry?: string };
+        Purp?: { Cd: string };
         RgltryRptg: { Dtls: { Tp: 'BALANCE OF PAYMENTS'; Cd: '100' } };
         SplmtryData: {
           Envlp: {
