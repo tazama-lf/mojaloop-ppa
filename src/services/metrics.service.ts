@@ -113,3 +113,14 @@ export const correlationParkedCounter = new Counter({
 export const recordCorrelationParked = (): void => {
   correlationParkedCounter.inc();
 };
+
+export const pacs008RawPartyIdCounter = new Counter({
+  name: 'ppa_pacs008_raw_party_id_total',
+  help: 'Count of pacs.008 party identifiers taken from the raw ILP packet because the cached quote had none - these accounts do not match the tokenized pain.001/pain.013 accounts',
+  labelNames: ['role'] as const,
+  registers: [registry],
+});
+
+export const recordPacs008RawPartyId = (role: 'payer' | 'payee'): void => {
+  pacs008RawPartyIdCounter.inc({ role });
+};

@@ -318,7 +318,7 @@ describe('pipeline.service', () => {
     expect(await statusOf(quoteCallbackExample.id, 'callback')).toBe('completed');
   });
 
-  it('dead-letters a schema-valid pacs.008 that fails the R-35 field-completeness check (no ilpPacket - EndToEndId/Cdtr.Nm/CdtrAcct.Nm empty)', async () => {
+  it('dead-letters a schema-valid pacs.008 that fails the R-35 field-completeness check (no ilpPacket - EndToEndId empty; payee still filled from the cached quote)', async () => {
     const anchor = 'anchor-completeness-1';
 
     const quoteRequest = baseEnvelope({
@@ -401,7 +401,7 @@ describe('pipeline.service', () => {
     expect(error).toMatchObject({ code: 'LOCAL_VALIDATION_FAILED' });
     expect(error?.description).toContain('field-completeness check failed');
     expect(error?.description).toContain('PmtId.EndToEndId');
-    expect(error?.description).toContain('Cdtr.Nm');
-    expect(error?.description).toContain('CdtrAcct.Nm');
+    expect(error?.description).not.toContain('Cdtr.Nm');
+    expect(error?.description).not.toContain('CdtrAcct.Nm');
   });
 });

@@ -325,9 +325,11 @@ describe('validation.service', () => {
       expect(checkPacs008Completeness(message)).toEqual([]);
     });
 
-    it('field-completeness check catches an empty Cdtr.Nm/CdtrAcct.Nm - no payee MSISDN available (ilpPacket undecodable, degraded)', () => {
+    it('field-completeness check catches an empty Cdtr.Nm/CdtrAcct.Nm - no payee MSISDN available (ilpPacket undecodable and no payee on the cached quote)', () => {
       const envelope = { id: 't1', body: { ...transferPrepareBody, ilpPacket: 'not-a-real-packet' } };
-      const message = buildPacs008(envelope, fullState, { msgId: 'm', creDtTm: 't' });
+      const { payee: _payee, ...quoteWithoutPayee } = quoteRequestBody;
+      const state = baseState({ quote: quoteWithoutPayee, quoteCallback: quoteCallbackBody, fxQuoteCallback: fxQuoteCallbackBody });
+      const message = buildPacs008(envelope, state, { msgId: 'm', creDtTm: 't' });
       expect(checkPacs008Completeness(message)).toEqual(expect.arrayContaining(['Cdtr.Nm', 'CdtrAcct.Nm']));
     });
   });

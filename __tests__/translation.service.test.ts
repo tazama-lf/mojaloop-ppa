@@ -14,6 +14,7 @@ const {
   resolvePain001Pin,
   resolvePain013Pin,
 } = await import('../src/services/translation.service.js');
+const { pacs008RawPartyIdCounter } = await import('../src/services/metrics.service.js');
 
 /** Builds a real ILP v4 Prepare packet, double base64url-encoded per FSD §7's decode chain. */
 function buildIlpPacket(embedded: Record<string, unknown>): string {
@@ -446,12 +447,43 @@ describe('translation.service', () => {
       expect(tx.SplmtryData.Envlp.Doc).toEqual({ Xprtn: '2025-10-13T13:15:10.546Z', InitgPty: { Glctn: { Lat: '0', Long: '0' } } });
     });
 
-    it('degrades gracefully when the ilpPacket is missing or undecodable - no transactionId/payee identity, still returns a message', () => {
+    it('degrades gracefully when the ilpPacket is missing or undecodable - no transactionId, party identity still from the cached quote', () => {
       const envelope = { id: 'transfer-1', body: { ...transferPrepareBody, ilpPacket: 'not-a-real-packet' } };
       const message = buildPacs008(envelope, fullState, { msgId: 'msg-3', creDtTm: 'ts' });
 
       expect(message.FIToFICstmrCdtTrf.CdtTrfTxInf.PmtId).toEqual({ InstrId: 'transfer-1', EndToEndId: '' });
-      expect(message.FIToFICstmrCdtTrf.CdtTrfTxInf.Cdtr.Nm).toBe('');
+      expect(message.FIToFICstmrCdtTrf.CdtTrfTxInf.Cdtr.Nm).toBe('16665551001');
+    });
+
+    it("takes party identifiers from the cached (MLA-tokenized) quote, not the raw ILP packet, so pacs.008's accounts match pain.001's", () => {
+      const tokenizedQuote = {
+        ...quoteRequestBody,
+        payer: { ...quoteRequestBody.payer, partyIdInfo: { ...quoteRequestBody.payer.partyIdInfo, partyIdentifier: 'tkn_payer' } },
+        payee: { partyIdInfo: { ...quoteRequestBody.payee.partyIdInfo, partyIdentifier: 'tkn_payee' } },
+      };
+      const state = baseState({ quote: tokenizedQuote, quoteCallback: quoteCallbackBody, fxQuoteCallback: fxQuoteCallbackBody });
+      const envelope = { id: '01K7EV9TNQ1VKX84N0GSQH6MDD', body: transferPrepareBody };
+      const tx = buildPacs008(envelope, state, { msgId: 'msg-3', creDtTm: 'ts' }).FIToFICstmrCdtTrf.CdtTrfTxInf;
+      const pain001 = buildPain001({ id: 'q-1', body: tokenizedQuote }, state, { msgId: 'msg-1', creDtTm: 'ts' }).CstmrCdtTrfInitn.PmtInf;
+
+      expect(tx.Dbtr.Id.PrvtId.Othr).toEqual([{ Id: 'tkn_payer', SchmeNm: { Prtry: 'MSISDN' } }]);
+      expect(tx.DbtrAcct.Id).toEqual(pain001.DbtrAcct.Id);
+      expect(tx.Cdtr.Id.PrvtId.Othr).toEqual([{ Id: 'tkn_payee', SchmeNm: { Prtry: 'MSISDN' } }]);
+      expect(tx.CdtrAcct.Id).toEqual(pain001.CdtTrfTxInf.CdtrAcct.Id);
+      expect(JSON.stringify(tx)).not.toContain('16665551001');
+      expect(JSON.stringify(tx)).not.toContain('16665551002');
+    });
+
+    it('falls back to the raw ILP identifiers, and counts it, when the cached quote has no party identifiers', async () => {
+      const before = (await pacs008RawPartyIdCounter.get()).values.reduce((n, v) => n + v.value, 0);
+      const state = baseState({ quoteCallback: quoteCallbackBody });
+      const envelope = { id: '01K7EV9TNQ1VKX84N0GSQH6MDD', body: transferPrepareBody };
+      const tx = buildPacs008(envelope, state, { msgId: 'msg-3', creDtTm: 'ts' }).FIToFICstmrCdtTrf.CdtTrfTxInf;
+      const after = (await pacs008RawPartyIdCounter.get()).values.reduce((n, v) => n + v.value, 0);
+
+      expect(tx.Dbtr.Id.PrvtId.Othr[0]?.Id).toBe('16665551002');
+      expect(tx.Cdtr.Id.PrvtId.Othr[0]?.Id).toBe('16665551001');
+      expect(after - before).toBe(2);
     });
 
     it('omits InstdAmt/XchgRate (domestic-currency case) when no FX-quote callback is cached', () => {

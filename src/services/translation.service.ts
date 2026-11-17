@@ -5,6 +5,7 @@ import type { MergeableField, TransactionState } from '../interfaces/correlation
 import type { Pacs002Message, Pacs008Message, TxSts } from '../interfaces/translation.js';
 import { decodeIlpPacketData } from './ilp.service.js';
 import { loggerService } from '../logger.js';
+import { recordPacs008RawPartyId } from './metrics.service.js';
 
 import {
   ZERO_AMOUNT,
@@ -151,7 +152,7 @@ function readDecodedIlpFields(body: unknown, envelopeId: string): DecodedIlpFiel
   const decoded = ilpPacketRaw === undefined ? undefined : decodeIlpPacketData(ilpPacketRaw);
   if (decoded === undefined) {
     loggerService.warn(
-      `pacs.008 for ${envelopeId}: ilpPacket missing or undecodable - emitting degraded (no decoded transactionId/payee identity)`,
+      `pacs.008 for ${envelopeId}: ilpPacket missing or undecodable - emitting degraded (no decoded transactionId; party identity from the cached quote only)`,
       'buildPacs008',
     );
     return { transactionId: undefined, payeeMsisdn: undefined, payerMsisdn: undefined, advisoryInitiatorType: undefined };
@@ -162,6 +163,29 @@ function readDecodedIlpFields(body: unknown, envelopeId: string): DecodedIlpFiel
     payerMsisdn: readString(decoded, ['payer', 'partyIdInfo', 'partyIdentifier']),
     advisoryInitiatorType: readString(decoded, ['transactionType', 'initiatorType']),
   };
+}
+
+/**
+ * The cached quote's identifiers are MLA-tokenized; the ILP packet's are raw. Preferring the quote
+ * keeps pacs.008's account ids identical to pain.001/pain.013's, so TMS resolves them to the same
+ * account holder. Raw ILP is a counted, logged fallback for when no quote identifier was cached.
+ */
+function resolvePartyMsisdn(
+  quote: Record<string, unknown> | undefined,
+  ilpValue: string | undefined,
+  role: 'payer' | 'payee',
+  envelopeId: string,
+): string {
+  const fromQuote = readString(quote, [role, 'partyIdInfo', 'partyIdentifier']);
+  if (fromQuote !== undefined) return fromQuote;
+  if (ilpValue !== undefined) {
+    recordPacs008RawPartyId(role);
+    loggerService.warn(
+      `pacs.008 for ${envelopeId}: no cached quote ${role} identifier - using raw ILP value, account id will not match pain.001/pain.013`,
+      'buildPacs008',
+    );
+  }
+  return ilpValue ?? '';
 }
 
 /** `Amt.InstdAmt`/`XchgRate` both derive from the same agreed FX-quote-callback pair - absent together for a domestic-currency transfer (FSD §7), not independently. */
@@ -202,9 +226,9 @@ export function buildPacs008(envelope: Pick<EventEnvelope, 'id' | 'body'>, state
     resolveDebtorName(quote) ??
     '';
   const payerBirthDt = readString(quote, ['payer', 'personalInfo', 'dateOfBirth']);
-  const payerMsisdn = ilp.payerMsisdn ?? readString(quote, ['payer', 'partyIdInfo', 'partyIdentifier']) ?? '';
+  const payerMsisdn = resolvePartyMsisdn(quote, ilp.payerMsisdn, 'payer', envelope.id);
   const payerDisplayName = readString(quote, ['payer', 'name']) ?? payerName;
-  const payeeMsisdn = ilp.payeeMsisdn ?? '';
+  const payeeMsisdn = resolvePartyMsisdn(quote, ilp.payeeMsisdn, 'payee', envelope.id);
 
   const settlementAmount = readMoney(body, ['amount']) ?? { Amt: ZERO_AMOUNT, Ccy: '' };
   const { instdAmt, xchgRate } = resolveFxAmounts(fxQuoteCallback);
