@@ -1,4 +1,5 @@
-import { beforeEach, describe, expect, it } from '@jest/globals';
+import { beforeEach, describe, expect, it, jest } from '@jest/globals';
+import { loggerService } from '../src/logger.js';
 import { mockPool } from './helpers/postgres-mock.js';
 import type { TransactionState } from '../src/interfaces/correlation.js';
 import { correlationParkedCounter, registry } from '../src/services/metrics.service.js';
@@ -43,6 +44,22 @@ describe('parked-correlation.service (US-PPA-16)', () => {
     await parkCorrelationState(state('anchor-3'));
     const text = await registry.metrics();
     expect(text).toContain('ppa_correlation_parked_total 1');
+  });
+
+  it('logs the park as a warning-level callback timeout carrying the transferId and both pacs.008 ids', async () => {
+    const warnSpy = jest.spyOn(loggerService, 'warn').mockImplementation(() => {});
+    const logSpy = jest.spyOn(loggerService, 'log');
+    try {
+      await parkCorrelationState(state('anchor-5'));
+      expect(warnSpy).toHaveBeenCalledWith(
+        'Callback timeout: no transfer fulfil before correlation TTL - transferId anchor-5, EndToEndId e-1, InstrId i-1; parked for late arrival',
+        'parkCorrelationState',
+      );
+      expect(logSpy).not.toHaveBeenCalled();
+    } finally {
+      warnSpy.mockRestore();
+      logSpy.mockRestore();
+    }
   });
 
   it('deletes a parked entry, a no-op if nothing was ever parked', async () => {
