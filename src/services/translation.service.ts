@@ -5,6 +5,7 @@ import type { MergeableField, TransactionState } from '../interfaces/correlation
 import type { Pacs002Message, Pacs008Message, TxSts } from '../interfaces/translation.js';
 import { decodeIlpPacketData } from './ilp.service.js';
 import { loggerService } from '../logger.js';
+import { recordPacs008RawPartyId } from './metrics.service.js';
 
 import {
   ZERO_AMOUNT,
@@ -32,29 +33,89 @@ export { buildPain001, buildPain013 } from './quote-translation.service.js';
  * (`pain001Pin`, `pain013Pin`, ...) - see `interfaces/correlation.ts`'s doc
  * comment for why this isn't a shared map.
  */
-async function resolvePin(field: MergeableField, existing: Pin | undefined, anchor: string, correlationId: string): Promise<Pin> {
-  if (existing !== undefined) return existing;
-  const pin: Pin = { msgId: ulid(), creDtTm: new Date().toISOString() };
+interface ResolvePinArgs {
+  field: MergeableField;
+  existing: Pin | undefined;
+  anchor: string;
+  correlationId: string;
+  authoredCreDtTm?: string | undefined;
+}
+
+async function resolvePin(args: ResolvePinArgs): Promise<Pin> {
+  if (args.existing !== undefined) return args.existing;
+  const pin: Pin = { msgId: ulid(), creDtTm: args.authoredCreDtTm ?? new Date().toISOString() };
   // `mergeState` takes a plain `Record<string, unknown>` payload; spreading rather than
   // passing `pin` directly avoids widening `Pin` itself to carry an index signature.
-  await mergeState(anchor, correlationId, field, { ...pin });
+  await mergeState(args.anchor, args.correlationId, args.field, { ...pin });
   return pin;
 }
 
+// For pacs.002 the inbound TRANSFER callback body carries the counterparty's
+// authored GrpHdr.CreDtTm already in ISO 20022 shape. Prefer that over
+// new Date() so the stamped pacs.002 reflects the real settlement time the
+// counterparty asserted, not PPA's own ingestion time. This matters for
+// time-window rules (010, 017, 076) that key their histograms on CreDtTm;
+// using ingestion time collapses the baseline to a single bucket during
+// Kafka replay. Falls back to new Date() when the field is missing or not
+// a string, preserving current behaviour for callbacks that don't carry it.
+function readAuthoredPacs002CreDtTm(envelope: EventEnvelope | undefined): string | undefined {
+  const body = envelope?.body as { GrpHdr?: { CreDtTm?: unknown } } | undefined;
+  const cre = body?.GrpHdr?.CreDtTm;
+  return typeof cre === 'string' ? cre : undefined;
+}
+
+// For pacs.008 the inbound TRANSFER request body doesn't carry a direct
+// GrpHdr.CreDtTm (it's a Mojaloop API-shape payload, not ISO). It does
+// carry `body.expiration` (and the ILP packet's own `expiration`), which
+// are the transfer's quote-expiration timestamp. For UAT replay the
+// EXPIRATION field preserves the relative spacing of consecutive
+// transactions (every TC's trigger has an expiration ~N seconds after the
+// pack's authored txn time, offset is consistent within a transaction),
+// so using it as the pacs.008 CreDtTm keeps time-window rules like rule-076
+// (which reads pacs.008 CreDtTm to compute gap-since-last) accurate.
+// Falls back to new Date() when expiration isn't on the envelope.
+function readAuthoredPacs008CreDtTm(envelope: EventEnvelope | undefined): string | undefined {
+  const body = envelope?.body as { expiration?: unknown } | undefined;
+  const exp = body?.expiration;
+  return typeof exp === 'string' ? exp : undefined;
+}
+
 export async function resolvePain001Pin(anchor: string, correlationId: string, state: TransactionState): Promise<Pin> {
-  return await resolvePin('pain001Pin', state.pain001Pin, anchor, correlationId);
+  return await resolvePin({ field: 'pain001Pin', existing: state.pain001Pin, anchor, correlationId });
 }
 
 export async function resolvePain013Pin(anchor: string, correlationId: string, state: TransactionState): Promise<Pin> {
-  return await resolvePin('pain013Pin', state.pain013Pin, anchor, correlationId);
+  return await resolvePin({ field: 'pain013Pin', existing: state.pain013Pin, anchor, correlationId });
 }
 
-export async function resolvePacs008Pin(anchor: string, correlationId: string, state: TransactionState): Promise<Pin> {
-  return await resolvePin('pacs008Pin', state.pacs008Pin, anchor, correlationId);
+export async function resolvePacs008Pin(
+  anchor: string,
+  correlationId: string,
+  state: TransactionState,
+  envelope?: EventEnvelope,
+): Promise<Pin> {
+  return await resolvePin({
+    field: 'pacs008Pin',
+    existing: state.pacs008Pin,
+    anchor,
+    correlationId,
+    authoredCreDtTm: readAuthoredPacs008CreDtTm(envelope),
+  });
 }
 
-export async function resolvePacs002Pin(anchor: string, correlationId: string, state: TransactionState): Promise<Pin> {
-  return await resolvePin('pacs002Pin', state.pacs002Pin, anchor, correlationId);
+export async function resolvePacs002Pin(
+  anchor: string,
+  correlationId: string,
+  state: TransactionState,
+  envelope?: EventEnvelope,
+): Promise<Pin> {
+  return await resolvePin({
+    field: 'pacs002Pin',
+    existing: state.pacs002Pin,
+    anchor,
+    correlationId,
+    authoredCreDtTm: readAuthoredPacs002CreDtTm(envelope),
+  });
 }
 
 /**
@@ -91,7 +152,7 @@ function readDecodedIlpFields(body: unknown, envelopeId: string): DecodedIlpFiel
   const decoded = ilpPacketRaw === undefined ? undefined : decodeIlpPacketData(ilpPacketRaw);
   if (decoded === undefined) {
     loggerService.warn(
-      `pacs.008 for ${envelopeId}: ilpPacket missing or undecodable - emitting degraded (no decoded transactionId/payee identity)`,
+      `pacs.008 for ${envelopeId}: ilpPacket missing or undecodable - emitting degraded (no decoded transactionId; party identity from the cached quote only)`,
       'buildPacs008',
     );
     return { transactionId: undefined, payeeMsisdn: undefined, payerMsisdn: undefined, advisoryInitiatorType: undefined };
@@ -102,6 +163,29 @@ function readDecodedIlpFields(body: unknown, envelopeId: string): DecodedIlpFiel
     payerMsisdn: readString(decoded, ['payer', 'partyIdInfo', 'partyIdentifier']),
     advisoryInitiatorType: readString(decoded, ['transactionType', 'initiatorType']),
   };
+}
+
+/**
+ * The cached quote's identifiers are MLA-tokenized; the ILP packet's are raw. Preferring the quote
+ * keeps pacs.008's account ids identical to pain.001/pain.013's, so TMS resolves them to the same
+ * account holder. Raw ILP is a counted, logged fallback for when no quote identifier was cached.
+ */
+function resolvePartyMsisdn(
+  quote: Record<string, unknown> | undefined,
+  ilpValue: string | undefined,
+  role: 'payer' | 'payee',
+  envelopeId: string,
+): string {
+  const fromQuote = readString(quote, [role, 'partyIdInfo', 'partyIdentifier']);
+  if (fromQuote !== undefined) return fromQuote;
+  if (ilpValue !== undefined) {
+    recordPacs008RawPartyId(role);
+    loggerService.warn(
+      `pacs.008 for ${envelopeId}: no cached quote ${role} identifier - using raw ILP value, account id will not match pain.001/pain.013`,
+      'buildPacs008',
+    );
+  }
+  return ilpValue ?? '';
 }
 
 /** `Amt.InstdAmt`/`XchgRate` both derive from the same agreed FX-quote-callback pair - absent together for a domestic-currency transfer (FSD §7), not independently. */
@@ -142,9 +226,9 @@ export function buildPacs008(envelope: Pick<EventEnvelope, 'id' | 'body'>, state
     resolveDebtorName(quote) ??
     '';
   const payerBirthDt = readString(quote, ['payer', 'personalInfo', 'dateOfBirth']);
-  const payerMsisdn = ilp.payerMsisdn ?? readString(quote, ['payer', 'partyIdInfo', 'partyIdentifier']) ?? '';
+  const payerMsisdn = resolvePartyMsisdn(quote, ilp.payerMsisdn, 'payer', envelope.id);
   const payerDisplayName = readString(quote, ['payer', 'name']) ?? payerName;
-  const payeeMsisdn = ilp.payeeMsisdn ?? '';
+  const payeeMsisdn = resolvePartyMsisdn(quote, ilp.payeeMsisdn, 'payee', envelope.id);
 
   const settlementAmount = readMoney(body, ['amount']) ?? { Amt: ZERO_AMOUNT, Ccy: '' };
   const { instdAmt, xchgRate } = resolveFxAmounts(fxQuoteCallback);

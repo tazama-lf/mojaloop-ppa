@@ -14,6 +14,7 @@ const {
   resolvePain001Pin,
   resolvePain013Pin,
 } = await import('../src/services/translation.service.js');
+const { pacs008RawPartyIdCounter } = await import('../src/services/metrics.service.js');
 
 /** Builds a real ILP v4 Prepare packet, double base64url-encoded per FSD §7's decode chain. */
 function buildIlpPacket(embedded: Record<string, unknown>): string {
@@ -446,12 +447,43 @@ describe('translation.service', () => {
       expect(tx.SplmtryData.Envlp.Doc).toEqual({ Xprtn: '2025-10-13T13:15:10.546Z', InitgPty: { Glctn: { Lat: '0', Long: '0' } } });
     });
 
-    it('degrades gracefully when the ilpPacket is missing or undecodable - no transactionId/payee identity, still returns a message', () => {
+    it('degrades gracefully when the ilpPacket is missing or undecodable - no transactionId, party identity still from the cached quote', () => {
       const envelope = { id: 'transfer-1', body: { ...transferPrepareBody, ilpPacket: 'not-a-real-packet' } };
       const message = buildPacs008(envelope, fullState, { msgId: 'msg-3', creDtTm: 'ts' });
 
       expect(message.FIToFICstmrCdtTrf.CdtTrfTxInf.PmtId).toEqual({ InstrId: 'transfer-1', EndToEndId: '' });
-      expect(message.FIToFICstmrCdtTrf.CdtTrfTxInf.Cdtr.Nm).toBe('');
+      expect(message.FIToFICstmrCdtTrf.CdtTrfTxInf.Cdtr.Nm).toBe('16665551001');
+    });
+
+    it("takes party identifiers from the cached (MLA-tokenized) quote, not the raw ILP packet, so pacs.008's accounts match pain.001's", () => {
+      const tokenizedQuote = {
+        ...quoteRequestBody,
+        payer: { ...quoteRequestBody.payer, partyIdInfo: { ...quoteRequestBody.payer.partyIdInfo, partyIdentifier: 'tkn_payer' } },
+        payee: { partyIdInfo: { ...quoteRequestBody.payee.partyIdInfo, partyIdentifier: 'tkn_payee' } },
+      };
+      const state = baseState({ quote: tokenizedQuote, quoteCallback: quoteCallbackBody, fxQuoteCallback: fxQuoteCallbackBody });
+      const envelope = { id: '01K7EV9TNQ1VKX84N0GSQH6MDD', body: transferPrepareBody };
+      const tx = buildPacs008(envelope, state, { msgId: 'msg-3', creDtTm: 'ts' }).FIToFICstmrCdtTrf.CdtTrfTxInf;
+      const pain001 = buildPain001({ id: 'q-1', body: tokenizedQuote }, state, { msgId: 'msg-1', creDtTm: 'ts' }).CstmrCdtTrfInitn.PmtInf;
+
+      expect(tx.Dbtr.Id.PrvtId.Othr).toEqual([{ Id: 'tkn_payer', SchmeNm: { Prtry: 'MSISDN' } }]);
+      expect(tx.DbtrAcct.Id).toEqual(pain001.DbtrAcct.Id);
+      expect(tx.Cdtr.Id.PrvtId.Othr).toEqual([{ Id: 'tkn_payee', SchmeNm: { Prtry: 'MSISDN' } }]);
+      expect(tx.CdtrAcct.Id).toEqual(pain001.CdtTrfTxInf.CdtrAcct.Id);
+      expect(JSON.stringify(tx)).not.toContain('16665551001');
+      expect(JSON.stringify(tx)).not.toContain('16665551002');
+    });
+
+    it('falls back to the raw ILP identifiers, and counts it, when the cached quote has no party identifiers', async () => {
+      const before = (await pacs008RawPartyIdCounter.get()).values.reduce((n, v) => n + v.value, 0);
+      const state = baseState({ quoteCallback: quoteCallbackBody });
+      const envelope = { id: '01K7EV9TNQ1VKX84N0GSQH6MDD', body: transferPrepareBody };
+      const tx = buildPacs008(envelope, state, { msgId: 'msg-3', creDtTm: 'ts' }).FIToFICstmrCdtTrf.CdtTrfTxInf;
+      const after = (await pacs008RawPartyIdCounter.get()).values.reduce((n, v) => n + v.value, 0);
+
+      expect(tx.Dbtr.Id.PrvtId.Othr[0]?.Id).toBe('16665551002');
+      expect(tx.Cdtr.Id.PrvtId.Othr[0]?.Id).toBe('16665551001');
+      expect(after - before).toBe(2);
     });
 
     it('omits InstdAmt/XchgRate (domestic-currency case) when no FX-quote callback is cached', () => {
@@ -494,6 +526,37 @@ describe('translation.service', () => {
       const message = buildPacs008(envelope, state, { msgId: 'msg-3', creDtTm: 'ts' });
 
       expect(message.FIToFICstmrCdtTrf.CdtTrfTxInf.Purp).toEqual({ Cd: 'MP2B' });
+    });
+
+    it.each([
+      ['WITHDRAWAL', 'BUSINESS', 'MWTH'],
+      ['WITHDRAWAL', 'CONSUMER', 'MWTH'],
+      ['PAYMENT', 'BUSINESS', 'MPAY'],
+      ['PAYMENT', 'CONSUMER', 'MPAY'],
+      ['REFUND', 'BUSINESS', 'MREF'],
+      ['REFUND', 'CONSUMER', 'MREF'],
+    ])('resolves Purp.Cd for scenario=%s initiatorType=%s to the CCH-local code %s', (scenario, initiatorType, expectedCd) => {
+      const envelope = { id: '01K7EV9TNQ1VKX84N0GSQH6MDD', body: transferPrepareBody };
+      const state = baseState({
+        quote: { ...quoteRequestBody, transactionType: { scenario, initiator: 'PAYER', initiatorType } },
+        quoteCallback: quoteCallbackBody,
+        fxQuoteCallback: fxQuoteCallbackBody,
+      });
+      const message = buildPacs008(envelope, state, { msgId: 'msg-3', creDtTm: 'ts' });
+
+      expect(message.FIToFICstmrCdtTrf.CdtTrfTxInf.Purp).toEqual({ Cd: expectedCd });
+    });
+
+    it('leaves Purp unset for DEPOSIT (deliberately unmapped so TC-DOC §3.7 .err / dead-letter path fires)', () => {
+      const envelope = { id: '01K7EV9TNQ1VKX84N0GSQH6MDD', body: transferPrepareBody };
+      const state = baseState({
+        quote: { ...quoteRequestBody, transactionType: { scenario: 'DEPOSIT', initiator: 'PAYER', initiatorType: 'BUSINESS' } },
+        quoteCallback: quoteCallbackBody,
+        fxQuoteCallback: fxQuoteCallbackBody,
+      });
+      const message = buildPacs008(envelope, state, { msgId: 'msg-3', creDtTm: 'ts' });
+
+      expect(message.FIToFICstmrCdtTrf.CdtTrfTxInf.Purp).toBeUndefined();
     });
 
     it("falls back to payer.name for Dbtr.Nm/InitgPty when personalInfo.complexName can't be decomposed into name parts (D10, markdowns/03_pacs008_mapping.md) - real DRPP captures send it as one opaque PII-tokenized string", () => {
@@ -652,6 +715,36 @@ describe('translation.service', () => {
       const existing = { msgId: 'already-pinned-002', creDtTm: '2020-01-01T00:00:00.000Z' };
       const pin = await resolvePacs002Pin('anchor-existing-002', 'corr-1', baseState({ pacs002Pin: existing }));
       expect(pin).toEqual(existing);
+    });
+
+    it('prefers the inbound callback envelope body.GrpHdr.CreDtTm over new Date() when present (keeps downstream time-window rules accurate during UAT replay)', async () => {
+      const envelope = {
+        msgType: 'callback',
+        eventType: 'TRANSFER',
+        id: 'any-transfer-id',
+        correlationId: 'corr-cre-dt-tm',
+        'fspiop-source': 'any',
+        body: { GrpHdr: { CreDtTm: '2026-11-10T06:00:06.557Z' } },
+        timestamp: '2026-11-11T10:22:01.654Z',
+      } as unknown as Parameters<typeof resolvePacs002Pin>[3];
+      const pin = await resolvePacs002Pin('anchor-authored-002', 'corr-cre-dt-tm', baseState({}), envelope);
+      expect(pin.creDtTm).toBe('2026-11-10T06:00:06.557Z');
+    });
+
+    it('falls back to new Date() when the envelope has no body.GrpHdr.CreDtTm (preserves current behaviour for unusual callback shapes)', async () => {
+      const envelope = {
+        msgType: 'callback',
+        eventType: 'TRANSFER',
+        id: 'any-transfer-id',
+        correlationId: 'corr-no-cre-dt-tm',
+        'fspiop-source': 'any',
+        body: {},
+        timestamp: '2026-11-11T10:22:01.654Z',
+      } as unknown as Parameters<typeof resolvePacs002Pin>[3];
+      const before = Date.now();
+      const pin = await resolvePacs002Pin('anchor-fallback-002', 'corr-no-cre-dt-tm', baseState({}), envelope);
+      const pinned = Date.parse(pin.creDtTm);
+      expect(pinned).toBeGreaterThanOrEqual(before);
     });
   });
 });

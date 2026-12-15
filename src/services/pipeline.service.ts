@@ -160,7 +160,7 @@ async function handlePain013(envelope: EventEnvelope, state: TransactionState, _
 
 /** Also runs the R-35 field-completeness check (US-PPA-12 AC) once schema validation itself passes. */
 async function handlePacs008(envelope: EventEnvelope, state: TransactionState, deps: Required<ProcessEnvelopeDeps>): Promise<void> {
-  const pin = await resolvePacs008Pin(state.key, envelope.correlationId, state);
+  const pin = await resolvePacs008Pin(state.key, envelope.correlationId, state, envelope);
   const message = buildPacs008(envelope, state, pin);
   const result = validatePacs008(message, envelope.id);
   if (!result.valid) {
@@ -264,7 +264,7 @@ async function handlePacs002(envelope: EventEnvelope, state: TransactionState, d
     return;
   }
 
-  const pin = await resolvePacs002Pin(resolvedState.key, envelope.correlationId, resolvedState);
+  const pin = await resolvePacs002Pin(resolvedState.key, envelope.correlationId, resolvedState, envelope);
   const message = buildPacs002(envelope, resolvedState, pin);
   const result = validatePacs002(message, envelope.id);
   if (!result.valid) {
