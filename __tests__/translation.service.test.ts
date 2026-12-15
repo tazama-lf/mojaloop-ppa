@@ -535,6 +535,8 @@ describe('translation.service', () => {
       ['PAYMENT', 'CONSUMER', 'MPAY'],
       ['REFUND', 'BUSINESS', 'MREF'],
       ['REFUND', 'CONSUMER', 'MREF'],
+      ['DEPOSIT', 'BUSINESS', 'MDEP'],
+      ['DEPOSIT', 'CONSUMER', 'MDEP'],
     ])('resolves Purp.Cd for scenario=%s initiatorType=%s to the CCH-local code %s', (scenario, initiatorType, expectedCd) => {
       const envelope = { id: '01K7EV9TNQ1VKX84N0GSQH6MDD', body: transferPrepareBody };
       const state = baseState({
@@ -547,10 +549,10 @@ describe('translation.service', () => {
       expect(message.FIToFICstmrCdtTrf.CdtTrfTxInf.Purp).toEqual({ Cd: expectedCd });
     });
 
-    it('leaves Purp unset for DEPOSIT (deliberately unmapped so TC-DOC §3.7 .err / dead-letter path fires)', () => {
+    it('leaves Purp unset for a scenario with no confirmed mapping rather than guessing', () => {
       const envelope = { id: '01K7EV9TNQ1VKX84N0GSQH6MDD', body: transferPrepareBody };
       const state = baseState({
-        quote: { ...quoteRequestBody, transactionType: { scenario: 'DEPOSIT', initiator: 'PAYER', initiatorType: 'BUSINESS' } },
+        quote: { ...quoteRequestBody, transactionType: { scenario: 'UNKNOWN', initiator: 'PAYER', initiatorType: 'BUSINESS' } },
         quoteCallback: quoteCallbackBody,
         fxQuoteCallback: fxQuoteCallbackBody,
       });

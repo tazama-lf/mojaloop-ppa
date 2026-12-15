@@ -28,7 +28,11 @@ export async function parkCorrelationState(state: TransactionState): Promise<voi
     [state.key, state.correlationId, JSON.stringify(state)],
   );
   recordCorrelationParked();
-  loggerService.log(`Correlation TTL approaching - parked state for transferId ${state.key}`, 'parkCorrelationState');
+  const ids = state.pacs008SentIds;
+  loggerService.warn(
+    `Callback timeout: no transfer fulfil before correlation TTL - transferId ${state.key}, EndToEndId ${ids?.endToEndId ?? 'none'}, InstrId ${ids?.instrId ?? 'none'}; parked for late arrival`,
+    'parkCorrelationState',
+  );
 }
 
 /** Late-arrival lookup (US-PPA-16 AC) - `undefined` if nothing was ever parked for this anchor. */

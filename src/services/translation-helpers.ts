@@ -148,9 +148,11 @@ export function buildAccount(msisdn: string, displayName: string): Pacs008Messag
  * `{scenario, initiatorType} → Purp.Cd`. CCH-local 4-char codes (not ISO
  * 20022 ExternalPurposeCode1Code) following the shape the deployment
  * already uses for TRANSFER (MP2P/MP2B). All five documented Mojaloop
- * scenarios except DEPOSIT get a mapping; DEPOSIT stays deliberately
- * unmapped so TC013's spec-expected .err exit path (via PPA dead-letter,
- * then alternative-case in rule-078) still fires.
+ * scenarios get a mapping. DEPOSIT maps to MDEP, which rule-078 has no
+ * case for, so it falls through to the alternative case (.err) as TC013
+ * expects. Leaving DEPOSIT unmapped would not reach rule-078 at all: the
+ * TMS pacs.008 schema requires Purp, so the pacs.008 is dead-lettered and
+ * the transaction is never evaluated.
  *
  * Code naming: M-prefix echoes MP2P/MP2B (M for Mobile). The 4 suffix
  * chars are a mnemonic for the scenario.
@@ -173,6 +175,8 @@ const CONFIRMED_PURPOSE_CODES: Readonly<Record<string, string>> = {
   'PAYMENT|BUSINESS': 'MPAY',
   'REFUND|CONSUMER': 'MREF',
   'REFUND|BUSINESS': 'MREF',
+  'DEPOSIT|CONSUMER': 'MDEP',
+  'DEPOSIT|BUSINESS': 'MDEP',
 };
 
 export function resolvePurposeCode(
